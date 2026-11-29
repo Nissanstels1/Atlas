@@ -10,12 +10,14 @@ import tempfile
 import urllib.request
 
 FILES = (
+    ('root/usr/lib/atlas/atlas.py',
+     '56819f210dfa58991c427783ddda1a41b0f2a60d4af26ba7708299283118d50a'),
     ('root/www/luci-static/resources/view/atlas/overview.js',
-     'cf0d9175b03c929d1b6af01a770df982ed10003eab270a29407aad33c1c10c73'),
-    ('root/www/luci-static/resources/view/atlas/overview_cf0d9175.js',
-     'cf0d9175b03c929d1b6af01a770df982ed10003eab270a29407aad33c1c10c73'),
+     '78e88372c656bb4dc2c21a45b5d79b7897b4f7bbb44e8c3bd4686a7f72a4cb5f'),
+    ('root/www/luci-static/resources/view/atlas/overview_78e88372.js',
+     '78e88372c656bb4dc2c21a45b5d79b7897b4f7bbb44e8c3bd4686a7f72a4cb5f'),
     ('root/usr/share/luci/menu.d/luci-app-atlas.json',
-     '317b7f016b0ad625864106bc071936fa4c7493a67428a25c47ede947df005e46'),
+     '0314b80f3dc1df1f9d371766f2f9964f2f4dfa353b4e4e280c4f1be5bde532d6'),
 )
 
 

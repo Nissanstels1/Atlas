@@ -1926,7 +1926,8 @@ def probe(node, binary=BINARY, directory=RUN, settings=None, website=None, deadl
     # Keep transport/DNS options but remove unrelated routing references.
     active_settings.update(sections=[], remote_lists=[], section_choices={},
                            fetch_lists_via_proxy=False, fetch_lists_section='',
-                           fetch_lists_subscription='', mixed_proxy_enabled=False)
+                           fetch_lists_subscription='', mixed_proxy_enabled=False,
+                           adaptive_proxy_enabled=False, adaptive_proxy_section='')
     config = make_config({'settings': active_settings, 'subscriptions': []}, tun=False,
                          mixed_port=listen_port, probe_node=node)
     test_url = urlsplit(website['url'] if website else active_settings['urltest_url'])
