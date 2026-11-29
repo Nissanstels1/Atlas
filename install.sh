@@ -35,6 +35,13 @@ p=Path(sys.argv[1])
 p.write_text(p.read_text().replace('/Atlas/main/','/Atlas/'+sys.argv[2]+'/'))
 PY
 sh "$directory/repair.sh"
+
+# Install the verified interface update without changing network settings.
+ui_ref=f88db022abc150090ce76b34b91e19e3e6d4d0f2
+wget -q -O "$directory/ui-refresh.py" "https://raw.githubusercontent.com/Nissanstels1/Atlas/$ui_ref/atlas-openwrt/tools/install-ui-refresh.py"
+actual=$(sha256sum "$directory/ui-refresh.py" | awk '{print $1}')
+[ "$actual" = 'd49f3c8afbbfcde5325362d7b7701213cc6c2670ec1b3f7dccd47cd7ffb0a414' ] || { echo 'Interface update checksum mismatch. Installation incomplete.'; exit 1; }
+/usr/bin/python3 "$directory/ui-refresh.py" "$ui_ref"
 /usr/bin/python3 -c 'from pathlib import Path; p=Path("/tmp/luci-indexcache"); p.unlink() if p.is_file() else None'
 /etc/init.d/rpcd restart
 # A visible LuCI menu alone does not mean the backend was installed successfully.

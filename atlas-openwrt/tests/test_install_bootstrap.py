@@ -30,6 +30,8 @@ class BootstrapTests(unittest.TestCase):
     def test_bundled_bootstrap_matches_current_overlay(self):
         digest = hashlib.sha256((ROOT / 'tools/repair-nanopi-audit.sh').read_bytes()).hexdigest()
         self.assertIn(digest, (ROOT / 'install.sh').read_text())
+        ui_digest = hashlib.sha256((ROOT / 'tools/install-ui-refresh.py').read_bytes()).hexdigest()
+        self.assertIn(ui_digest, (ROOT / 'install.sh').read_text())
 
     def test_repair_manifest_and_selected_view_match_sources(self):
         script = (ROOT / 'tools/repair-nanopi-audit.sh').read_text()
@@ -37,8 +39,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIsNotNone(match)
         files = ast.literal_eval(match.group(1))
         for relative, expected in files.items():
-            # The existing installer remains pinned to the earlier UI.
-            # The separately available UI-only updater replaces these files.
+            # These files are updated by the subsequent UI-only installer step.
             if relative in ('root/www/luci-static/resources/view/atlas/overview.js',
                             'root/usr/share/luci/menu.d/luci-app-atlas.json'):
                 continue
@@ -75,6 +76,9 @@ class BootstrapTests(unittest.TestCase):
             installer.write_text('#!/bin/sh\necho release >> "' + shell_path(log) + '"\n')
             repair=base / 'repair.sh'
             repair.write_text('#!/bin/sh\necho repair >> "'+shell_path(log)+'"\n')
+            ui_helper=base / 'ui-refresh.py'
+            ui_helper.write_text('from pathlib import Path\nPath('+repr(str(log))+').open("a").write("ui\\n")\n' +
+                                 ('raise SystemExit(1)\n' if failure == 'ui' else ''))
             rpcd=base / 'rpcd'
             rpcd.write_text('#!/bin/sh\necho rpcd >> "'+shell_path(log)+'"\n')
             rpcd.chmod(0o755)
@@ -87,7 +91,7 @@ class BootstrapTests(unittest.TestCase):
                 python.chmod(0o755)
             bodies = {
                 'id': 'echo 0', 'uname': 'echo aarch64',
-                'wget': 'case "$4" in *repair-nanopi-audit.sh) cp "'+shell_path(repair)+'" "$3";; *) cp "'+shell_path(installer)+'" "$3";; esac',
+                'wget': 'case "$4" in *repair-nanopi-audit.sh) cp "'+shell_path(repair)+'" "$3";; *install-ui-refresh.py) cp "'+shell_path(ui_helper)+'" "$3";; *) cp "'+shell_path(installer)+'" "$3";; esac',
                 manager: 'echo "$*" >> "' + shell_path(log) + '"\n' + ('exit 1' if failure == 'manager' else 'exit 0'),
                 'ubus': 'exit 1' if failure == 'rpc' else 'echo atlas',
                 'sleep': 'exit 0',
@@ -104,6 +108,9 @@ class BootstrapTests(unittest.TestCase):
                                         '[ -x "'+shell_path(binaries / command)+'" ]')
             source = source.replace('63bc588105e12aff89e9dff8713cc112a7130a7bb02517b593e90cde58e63497', hashlib.sha256(installer.read_bytes()).hexdigest())
             source=re.sub(r"'[0-9a-f]{64}'(?= \] \|\| \{ echo 'Post-release repair)","'"+hashlib.sha256(repair.read_bytes()).hexdigest()+"'",source)
+            if failure != 'ui_checksum':
+                source = source.replace('d49f3c8afbbfcde5325362d7b7701213cc6c2670ec1b3f7dccd47cd7ffb0a414',
+                                        hashlib.sha256(ui_helper.read_bytes()).hexdigest())
             for original, target in [('/etc/openwrt_release', release), ('/usr/bin/python3', python), ('/usr/libexec/rpcd/atlas', backend),('/etc/init.d/rpcd',rpcd)]:
                 source = source.replace(original, shell_path(target))
             source = source.replace('/tmp/atlas-bootstrap.', shell_path(base) + '/atlas-bootstrap.')
@@ -123,18 +130,21 @@ class BootstrapTests(unittest.TestCase):
                 self.assertIn('python3-cryptography', operations)
                 self.assertIn('release', operations)
                 self.assertIn('repair', operations)
+                self.assertIn('ui', operations)
                 self.assertIn('rpcd', operations)
                 self.assertIn('backend verified', result.stdout)
 
     def test_incomplete_install_is_never_successful(self):
         for manager in ('opkg', 'apk'):
-            for failure in ('python', 'manager', 'backend', 'methods', 'rpc'):
+            for failure in ('python', 'manager', 'ui', 'ui_checksum', 'backend', 'methods', 'rpc'):
                 with self.subTest(manager=manager, failure=failure):
                     result, operations = self.run_fixture(manager, failure)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn('backend verified', result.stdout)
                     if failure in ('python', 'manager'):
                         self.assertNotIn('release', operations)
+                    if failure in ('ui', 'ui_checksum'):
+                        self.assertNotIn('rpcd', operations)
 
 
 if __name__ == '__main__':
