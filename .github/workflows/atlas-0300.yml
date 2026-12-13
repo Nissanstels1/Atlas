@@ -1,0 +1,33 @@
+name: Publish Atlas 0.30.0
+on:
+  push:
+    branches: [release/atlas-0.30.0]
+permissions:
+  contents: write
+concurrency: atlas-release-0300
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify release files
+        run: |
+          set -eu
+          mkdir publish
+          for folder in releases/atlas-0.30.0/*; do
+            cat "$folder"/part-* > "publish/$(basename "$folder")"
+          done
+          cmp install.sh publish/install.sh
+          cd publish
+          sha256sum -c SHA256SUMS
+          for pkg in *.run; do
+            grep -q "$(sha256sum "$pkg" | cut -d' ' -f1)" install.sh
+          done
+          for src in *.zip; do unzip -tq "$src"; done
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.30.0-beta publish/* --target 569bde29d7353105ac157d5a9777557acd809c30 --prerelease --title 'Atlas 0.30.0 beta' --notes 'Защита автообхода при массовом сбое, параллельный резерв, оптимизация больших групп и интерфейса. Единые установщики для ARM64 и x86_64 с opkg или apk. Перед обновлением сохраните настройки. После установки примените настройки в LuCI.'
