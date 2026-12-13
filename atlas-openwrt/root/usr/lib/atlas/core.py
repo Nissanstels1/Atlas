@@ -1378,7 +1378,7 @@ def validate_settings(data):
     if total_entries > MAX_TOTAL_RULE_LIST_ENTRIES:
         raise AtlasError('Общий кеш списков ограничен 50000 правилами')
     result['remote_lists'] = lists
-    if result['auto_strategy'] not in ('fastest', 'slowest', 'stable'):
+    if result['auto_strategy'] not in ('fastest', 'slowest', 'stable', 'smart'):
         raise AtlasError('Критерий автовыбора должен быть fastest, slowest или stable')
     for key in ('min_ping_ms', 'max_ping_ms'):
         if type(result[key]) is not int or not 0 <= result[key] <= 60000:
@@ -1805,6 +1805,8 @@ def rank_auto_candidates(candidates, settings, previous=None):
     within_tolerance=(current is not None and
                       (current[3] + settings['auto_tolerance_ms'] >= best[3] if settings['auto_strategy']=='slowest'
                        else current[3] <= best[3] + settings['auto_tolerance_ms']))
+    if current is not None and settings['auto_strategy']=='smart':
+        within_tolerance=current[2]<=best[2]+settings['auto_tolerance_ms']
     if current is not None and current[:2] == best[:2] and within_tolerance:
         return current[4]
     return best[4]
@@ -2503,7 +2505,7 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
     if tun and not probe_node:
         capacity=dns_cache_capacity()
         if capacity>1024:config['dns']['cache_capacity']=capacity
-    if settings['direct_fakeip_doh'] and not probe_node:
+    if (settings['direct_fakeip_doh'] or tun) and not probe_node:
         config['dns']['independent_cache'] = True
     if settings['default_interface']:
         config['route']['default_interface'] = settings['default_interface']

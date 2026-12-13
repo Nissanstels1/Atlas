@@ -416,6 +416,10 @@ return view.extend({
                 self.offline = false;
                 if (d.job && d.job.id && (d.job.status === 'done' || d.job.status === 'error') &&
                     (previous.id !== d.job.id || previous.status !== d.job.status)) {
+                    if(self.tab==='settings' && (d.job.operation==='check_update'||d.job.operation==='install_update')){
+                        var controls=self.root.querySelector('.at-upgrade-panel');
+                        if(controls)controls.replaceWith(self.upgradeControls(d));
+                    }
                     ui.addNotification(null, node('p', '', label(d.job.message)), d.job.status === 'error' ? 'error' : 'info');
                 }
                 if (self.tab === 'nodes' && self.searchFocused && self.updateNodeTable) self.updateNodeTable();
@@ -442,6 +446,20 @@ return view.extend({
     reload: function() {
         var self = this;
         return self.requestStatus(true).then(function(d) { self.data = d; self.draw(); });
+    },
+    upgradeControls: function(d) {
+        var self=this, info=d.upgrade_info || {}, next=info.version && info.version!==d.version && Date.now()/1000-info.at<3600;
+        return node('div','at-section-head at-upgrade-panel',[
+            node('strong','',label('Atlas '+d.version+(next?' → '+info.version:''))),
+            self.button('Проверить обновления',function(){return self.action('check_update');},'',self.busy()),
+            next?self.button('Обновить Atlas',function(){
+                ui.showModal('Установить Atlas '+info.version+'?',[
+                    node('p','',label('Настройки сохранятся. Возможен краткий перерыв связи. При ошибке запуска Atlas попробует вернуть прежнюю версию.')),
+                    self.button('Отмена',function(){ui.hideModal();},'ghost'),
+                    self.button('Установить',function(){ui.hideModal();return self.action('install_update');},'primary')
+                ]);
+            },'primary',self.busy()):node('span','',[])
+        ]);
     },
     action: function(operation, id) {
         var self = this;
@@ -759,7 +777,7 @@ return view.extend({
         var runtime = d.runtime || {};
         return node('div', 'at-content', [self.sectionHead('Доступные серверы', 'Замеры и профили, выбранные вашими секциями.', self.button('Ручная HTTPS-проверка', function() { return self.action('probe'); }, 'primary', self.busy() || !eligible)),
             atlasElement('details',{'class':'at-profile-help'},[atlasElement('summary',{},'О проверках'),node('p','at-footnote',label('Движок проверяет профили с заданным интервалом. Atlas раз в минуту смотрит готовые результаты, а действующий профиль может проверить отдельно перед общей очередью или при пропавшем замере. Ручной тест показан отдельно. Любимый профиль переключается для новых соединений в автоматических секциях, где проходит фильтры. Если нет свежего замера, Atlas сначала проверяет этот профиль. При отказе выбирается запасной. Ручной выбор в отдельной секции сохраняется.')),node('p','at-footnote',label('Проверка страны выполняет HTTPS запрос через выбранный профиль к ipapi.co. Сервис видит выходной IP; Atlas сохраняет только код страны и время. При изменении страны фильтры применяются заново; если допустимых серверов нет, туннель останавливается с fail-closed.'))]),
-            node('div', 'at-auto-card', [node('div', '', [node('strong', '', label('Фильтры профилей')), node('p', '', label('Выбор: ' + ({fastest:'минимальный пинг',slowest:'максимальный пинг',stable:'стабильный'}[d.settings.auto_strategy] || 'по задержке') + ' · допущено ' + eligible + ' из ' + d.nodes.length)), node('p', '', label('Разрешённые страны: ' + ((d.settings.countries || []).join(', ') || 'все') + ' · исключены: ' + ((d.settings.excluded_countries || []).join(', ') || 'нет') + ' · ' + (d.settings.selected === 'auto' ? 'автоматический режим' : 'ручной выбор') + ' · порог смены: '+d.settings.auto_tolerance_ms+' мс'))]), self.button('Общие фильтры профилей', function() { self.autoDialog(); }, '', self.busy())]),
+            node('div', 'at-auto-card', [node('div', '', [node('strong', '', label('Фильтры профилей')), node('p', '', label('Выбор: ' + ({fastest:'минимальный пинг',slowest:'максимальный пинг',stable:'стабильный',smart:'умный выбор'}[d.settings.auto_strategy] || 'по задержке') + ' · допущено ' + eligible + ' из ' + d.nodes.length)), node('p', '', label('Разрешённые страны: ' + ((d.settings.countries || []).join(', ') || 'все') + ' · исключены: ' + ((d.settings.excluded_countries || []).join(', ') || 'нет') + ' · ' + (d.settings.selected === 'auto' ? 'автоматический режим' : 'ручной выбор') + ' · порог смены: '+d.settings.auto_tolerance_ms+' мс'))]), self.button('Общие фильтры профилей', function() { self.autoDialog(); }, '', self.busy())]),
             node('section', 'at-card at-padded at-runtime-summary', [node('h3', '', label('Текущий общий профиль')), node('p', 'at-runtime-name', label(runtime.available && runtime.selected ? runtime.name : runtime.message || 'Данные движка недоступны')), runtime.selected ? node('p', 'at-footnote', label((runtime.automatic || d.settings.selected === 'auto' ? 'Автоматический режим' : 'Вручную') + ' · в активной группе: ' + runtime.candidate_count + (runtime.last_delay_ms ? ' · последний замер: ' + runtime.last_delay_ms + ' мс (' + liveDate(runtime.last_check) + ')' : ''))) : label(''), node('p', 'at-footnote', label('Выбор узла сам по себе не подтверждает доступность соединения. После изменения настроек активная группа обновляется при применении.'))]),
             (runtime.groups || []).length ? node('section', 'at-card at-padded', [node('h3', '', label('Пулы подписок')), node('div', '', (runtime.groups || []).map(function(g) { var sub = d.subscriptions.find(function(x) { return 'pool_' + x.id === g.group; }); return node('p', 'at-footnote', label((sub ? sub.name : g.group) + ': ' + g.name)); }))]) : label(''),
             eligible === 1 ? node('p', 'at-inline-error', label('Фильтры оставили один узел. При его отказе переключаться не на что; другая страна автоматически не добавится.')) : label(''),
@@ -781,7 +799,7 @@ return view.extend({
         var tolerance = node('input', 'at-input', [], { type: 'number', min: 1, max: 2000, value: s.auto_tolerance_ms || 80 });
         var minPing = node('input', 'at-input', [], { type: 'number', min: 0, max: 60000, value: s.min_ping_ms || 0 });
         var maxPing = node('input', 'at-input', [], { type: 'number', min: 0, max: 60000, value: s.max_ping_ms || 0 });
-        var strategy = node('select', 'at-input', [atlasElement('option', { value: 'fastest', selected: (s.auto_strategy || 'fastest') === 'fastest' }, 'Минимальный пинг'), atlasElement('option', { value: 'slowest', selected: s.auto_strategy === 'slowest' }, 'Максимальный пинг'), atlasElement('option', { value: 'stable', selected: s.auto_strategy === 'stable' }, 'Наиболее стабильный пинг')]);
+        var strategy = node('select', 'at-input', [atlasElement('option', { value: 'fastest', selected: (s.auto_strategy || 'fastest') === 'fastest' }, 'Минимальный пинг'), atlasElement('option', { value: 'slowest', selected: s.auto_strategy === 'slowest' }, 'Максимальный пинг'), atlasElement('option', { value: 'stable', selected: s.auto_strategy === 'stable' }, 'Наиболее стабильный пинг'), atlasElement('option', { value: 'smart', selected: s.auto_strategy === 'smart' }, 'Умный выбор · видео и стабильность')]);
         var extensions = self.urltestExtensions(s);
         var testUrl = atlasLinkInput('',s.urltest_url || 'https://www.gstatic.com/generate_204','https://www.gstatic.com/generate_204');
         var interrupt = node('input', '', [], { type: 'checkbox', checked: !!s.interrupt_connections });
@@ -793,7 +811,7 @@ return view.extend({
             self.field('Предпочесть страны', preferredCountries, 'Порядок важен: EE, DE сначала выберет Эстонию, затем Германию.'),
             node('label', 'at-checkbox', [verifiedCountries, label('Для фильтров стран использовать только проверенный IP выхода')]),
             node('p', 'at-footnote', label('Проверьте нужные серверы в таблице перед включением. Результат действует 30 дней. Непроверенные страны исключаются при заданном фильтре.')),
-            self.field('Критерий пинга', strategy, 'Критерии применяются отдельно к общему пулу и каждому пулу подписки. Atlas пересматривает выбор раз в минуту по свежим измерениям sing-box.'),
+            self.field('Критерий пинга', strategy, 'Умный выбор учитывает задержку, стабильность и текущие загрузки. При воспроизведении видео сохраняет доступный профиль. Любимый профиль имеет приоритет.'),
             node('div', 'at-grid-2', [self.field('Минимальный пинг, мс', minPing, '0 — без минимума.'), self.field('Максимальный пинг, мс', maxPing, '0 — без максимума; профили выше порога исключаются.')]),
             self.field('HTTPS адрес для проверки пинга', testUrl, 'Измеряется TLS/HTTP ответ через каждый прокси.'), extensions.element,
             self.field('Протоколы', protocols, 'vless, vmess, trojan, shadowsocks, hysteria2, tuic, socks, http'),
@@ -1445,7 +1463,7 @@ return view.extend({
         var configDir = node('input','at-input at-config-dir',[],{value:d.settings.config_custom_dir || '',placeholder:'/mnt/usb/atlas'});
         var cacheStorage = node('select', 'at-input', [atlasElement('option', { value: 'flash', selected: (d.settings.cache_storage || 'flash') === 'flash' }, 'Flash'), atlasElement('option', { value: 'ram', selected: d.settings.cache_storage === 'ram' }, 'RAM'), atlasElement('option', { value: 'external', selected: d.settings.cache_storage === 'external' }, 'USB/внешнее хранилище')]);
         var cachePath = node('input', 'at-input', [], { value: d.settings.cache_custom_path || '', placeholder: '/mnt/usb/atlas-cache.db' });
-        return node('div', 'at-content', [self.sectionHead('Настройки Atlas', 'Обновления и сведения о системе'),
+        return node('div', 'at-content', [self.sectionHead('Настройки Atlas', 'Обновления и сведения о системе'), self.upgradeControls(d),
             self.settingsLayout([self.field('Обновлять подписки и списки каждые, часов', interval, 'От 1 до 168. Минутный планировщик запускает обновление только при наступлении срока.'),
                 self.field('Активный пул профилей', maxActive, 'Хранится до 4096 профилей суммарно; размер runtime-пула ограничивает память роутера.'),
                 self.field('DNS для приложений', dnsFilter, 'Выбранный DNS идет через прокси. UDP вариант шифруется только транспортом прокси.'),

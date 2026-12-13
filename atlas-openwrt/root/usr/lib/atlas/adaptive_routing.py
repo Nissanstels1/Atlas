@@ -5,6 +5,8 @@ connections; any temporary exact-domain route requires a verified tunnel.
 """
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+TUNNEL_SLOTS=BoundedSemaphore(4)
 import base64
 import http.client
 import ipaddress
@@ -444,6 +446,7 @@ def direct_tls_probe(host, address, timeout=1.6, *, context=None):
 
 def atlas_verifier(settings, proxy_port, username, password, *, require_direct_failure=False, report_direct=False):
     """Prepare a fail-closed probe using the current configured DoH service."""
+    latency=deque(maxlen=12)
     def verify(host):
         current=settings()
         if not may_probe(host,current):return False
@@ -464,9 +467,33 @@ def atlas_verifier(settings, proxy_port, username, password, *, require_direct_f
             # Try the bounded direct destinations at the same time. Both must
             # fail before a stalled site can be considered for proxy routing.
             with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-                direct_results=list(pool.map(lambda address:direct_tls_probe(host,address),targets))
+                samples=tuple(latency)
+                timeout=min(2.8,max(.95,4*max(samples))) if len(samples)>=4 else 1.6
+                def direct(address):
+                    started=time.monotonic()
+                    ok=direct_tls_probe(host,address,timeout=timeout)
+                    if ok:latency.append(time.monotonic()-started)
+                    return ok
+                direct_results=list(pool.map(direct,targets))
             if any(direct_results):return 'direct' if report_direct else False
-        return any(tunnel_tls_probe(host,address,proxy_port,username,password) for address in targets)
+        if not targets or not may_probe(host,settings()):return False
+        # Probe both confirmed public destinations concurrently, bounded per worker.
+        from concurrent.futures import wait,as_completed
+        pool=ThreadPoolExecutor(max_workers=2)
+        try:
+            def check(ip):
+                if not TUNNEL_SLOTS.acquire(False):return False
+                try:return tunnel_tls_probe(host,ip,proxy_port,username,password)
+                finally:TUNNEL_SLOTS.release()
+            jobs=[pool.submit(check,targets[0])]
+            if len(targets)>1:
+                done,_=wait(jobs,timeout=.25)
+                if done and jobs[0].result():return True
+                if not may_probe(host,settings()):return False
+                jobs.append(pool.submit(check,targets[1]))
+            return any(f.result() for f in as_completed(jobs))
+        finally:
+            pool.shutdown(wait=False)
     return verify
 
 
@@ -596,6 +623,8 @@ class AdaptiveWorker:
         self.lookups=deque()
         self.fail_sites={}
         self.pause_until=0
+        self.recent_direct={}
+        self.recovery=set()
         self.completed=queue.Queue(maxsize=2)
 
     def offer(self, line):
@@ -650,6 +679,7 @@ class AdaptiveWorker:
                     continue
                 snapshot=self.connection_snapshot()
                 if not isinstance(snapshot,dict) or not isinstance(snapshot.get('connections'),list):continue
+                self._observe_recovery(snapshot,self.policy.now())
                 for host,address in self.stalls.observe(snapshot):
                     try:self.queue.put_nowait((host,address,True))
                     except queue.Full:break
@@ -687,6 +717,28 @@ class AdaptiveWorker:
         finally:
             self.completed.put_nowait((host,address,success))
 
+    def _observe_recovery(self,snapshot,now):
+        # Only new successful direct transfers count. No external health beacon.
+        deadline=self.pause_until
+        if not deadline or now>=deadline:
+            self.recent_direct={}
+            self.recovery.clear()
+            return
+        current={}
+        for row in snapshot.get('connections',[])[:512]:
+            if not isinstance(row,dict) or row.get('chains')!=['direct']:continue
+            meta=row.get('metadata') or {}
+            host=meta.get('host','') if isinstance(meta,dict) else ''
+            ident=row.get('id')
+            size=row.get('download')
+            if not isinstance(ident,str) or not isinstance(host,str) or '.' not in host or type(size)!=int:continue
+            current[ident]=size
+            if size>=4096 and self.recent_direct.get(ident)==0:
+                self.recovery.add('.'.join(host.lower().split('.')[-2:]))
+        self.recent_direct=current
+        if len(self.recovery)>=2 and deadline==self.pause_until:
+            self.pause_until=0
+
     def _burst(self,host,now):
         # Pause new automatic routes only, never disturb active connections.
         if now<self.pause_until:return True
@@ -694,6 +746,8 @@ class AdaptiveWorker:
         self.fail_sites['.'.join(host.split('.')[-2:])]=now
         if len(self.fail_sites)<4:return False
         self.fail_sites.clear()
+        self.recent_direct={}
+        self.recovery.clear()
         self.pause_until=now+45
         return True
 

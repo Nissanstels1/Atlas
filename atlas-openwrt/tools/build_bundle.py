@@ -6,8 +6,8 @@ sha=lambda data:hashlib.sha256(data).hexdigest()
 def bundle(arch,kind):
     cpu='aarch64_generic' if arch=='aarch64' else arch
     manager='opkg' if kind=='ipk' else 'apk'
-    app='luci-app-atlas_0.30.0-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.30.0-r1.apk'
-    engine='atlas-engine_1.13.21-4_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r4'+('_'+cpu if arch=='aarch64' else '')+'.apk'
+    app='luci-app-atlas_0.31.0-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.31.0-r1.apk'
+    engine='atlas-engine_1.13.21-5_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r5'+('_'+cpu if arch=='aarch64' else '')+'.apk'
     data=io.BytesIO()
     with tarfile.open(fileobj=data,mode='w') as archive:
         for name in (app,engine):
@@ -28,7 +28,7 @@ trap 'rm -rf "$dir"' EXIT HUP INT TERM
 [ "$(tail -n +@LINE@ "$0" | sha256sum | awk '{print $1}')" = '@SHA@' ] || { echo 'Corrupt payload'; exit 1; }
 tail -n +@LINE@ "$0" | tar -xf - -C "$dir"
 mkdir -p /etc/atlas
-if [ -f /etc/atlas/state.json ]; then
+if [ "${1:-}" != --rollback ] && [ -f /etc/atlas/state.json ]; then
     cp /etc/atlas/state.json /etc/atlas/upgrade-backup.json.tmp
     chmod 600 /etc/atlas/upgrade-backup.json.tmp
     mv /etc/atlas/upgrade-backup.json.tmp /etc/atlas/upgrade-backup.json
@@ -42,7 +42,7 @@ rm -f /tmp/luci-indexcache
 i=0
 while [ "$i" -lt 30 ]; do
     if [ "$(ubus list atlas 2>/dev/null || true)" = atlas ]; then
-        echo 'Atlas 0.30.0 installed. Open LuCI and apply settings.'
+        echo 'Atlas 0.31.0 installed. Open LuCI and apply settings.'
         exit 0
     fi
     i=$((i+1))
@@ -51,10 +51,10 @@ done
 echo 'Atlas RPC unavailable'
 exit 1
 """
-    install='opkg update\nopkg install luci "$dir"/@ENGINE@ "$dir"/@APP@' if kind=='ipk' else 'apk update\napk add luci\napk add --allow-untrusted "$dir"/@ENGINE@ "$dir"/@APP@'
+    install='case "${1:-}" in --rollback) set -- --force-downgrade ;; --managed) set -- ;; *) opkg update; set -- luci ;; esac\nopkg install "$@" "$dir"/@ENGINE@ "$dir"/@APP@' if kind=='ipk' else 'case "${1:-}" in --rollback|--managed) set -- --no-network ;; *) apk update; apk add luci; set -- ;; esac\napk add "$@" --allow-untrusted "$dir"/@ENGINE@ "$dir"/@APP@'
     head=head.replace('@INSTALL@',install).replace('@ENGINE@',engine).replace('@APP@',app).replace('@SHA@',sha(raw)).replace('@MANAGER@',manager).replace('@ARCH@',arch)
     head=head.replace('@LINE@',str(head.count('\n')+1))
-    path=dist/('Atlas-0.30.0-'+arch+'-'+manager+'.run')
+    path=dist/('Atlas-0.31.0-'+arch+'-'+manager+'.run')
     path.write_bytes(head.encode()+raw)
     return path
 
@@ -77,7 +77,7 @@ case "$platform" in
 esac
 pkg=$(mktemp /tmp/atlas-installer.XXXXXX)
 trap 'rm -f "$pkg"' EXIT HUP INT TERM
-wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.30.0-beta/Atlas-0.30.0-$platform.run"
+wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.31.0-beta/Atlas-0.31.0-$platform.run"
 [ "$(sha256sum "$pkg" | awk '{print $1}')" = "$hash" ] || { echo 'Installer checksum mismatch'; exit 1; }
 sh "$pkg"
 """

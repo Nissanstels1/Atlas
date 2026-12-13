@@ -1,0 +1,225 @@
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -259,7 +259,21 @@
+ 	return selected.(adapter.DirectRouteOutbound).NewDirectRouteConnection(metadata, routeContext, timeout)
+ }
+ 
++type retryWindow struct {
++	failures int
++	due      time.Time
++}
++
++// A group owns at most one entry per failed member. Never defer live
++// selections, manual checks or recovery when the group lacks alternatives.
++func (w retryWindow) failed(now time.Time, interval time.Duration) retryWindow {
++	w.failures = min(w.failures+1, 4)
++	w.due = now.Add(min(interval*time.Duration(1<<(w.failures-1)), 30*time.Minute))
++	return w
++}
++
+ type URLTestGroup struct {
++	retryWindows                 map[string]retryWindow
+ 	ctx                          context.Context
+ 	outbound                     adapter.OutboundManager
+ 	pause                        pause.Manager
+@@ -481,7 +495,7 @@
+ // URLTest is the Clash API's round: it does not wait for the selection, which may run a
+ // download test.
+ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
+-	result, err := g.urlTestRound(ctx, false)
++	result, err := g.urlTestRound(ctx, true)
+ 	g.requestUpdateCheck()
+ 	return result, err
+ }
+@@ -507,7 +521,43 @@
+ 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
+ 	checked := make(map[string]bool)
+ 	var resultAccess sync.Mutex
+-	for _, detour := range g.members {
++	members := g.members
++	active := make(map[string]bool)
++	if len(members) >= 64 {
++		for _, ob := range g.outbound.Outbounds() {
++			if sel, ok := ob.(*Selector); ok {
++				active[sel.Now()] = true
++			}
++		}
++		if ob := g.selectedOutboundTCP.Load(); ob != nil {
++			active[ob.Tag()] = true
++		}
++		if ob := g.selectedOutboundUDP.Load(); ob != nil {
++			active[ob.Tag()] = true
++		}
++		members = slices.Clone(members)
++		slices.SortStableFunc(members, func(a, b adapter.Outbound) int {
++			if active[a.Tag()] == active[b.Tag()] {
++				return 0
++			}
++			if active[a.Tag()] {
++				return -1
++			}
++			return 1
++		})
++	}
++	if g.retryWindows == nil {
++		g.retryWindows = make(map[string]retryWindow)
++	}
++	healthy := 0
++	now := time.Now()
++	for _, ob := range members {
++		if h := g.history.LoadURLTestHistory(RealTag(ob)); h != nil && now.Sub(h.Time) < 2*g.interval+C.TCPTimeout {
++			healthy++
++		}
++	}
++	failed := make(map[string]bool)
++	for _, detour := range members {
+ 		tag := detour.Tag()
+ 		realTag := RealTag(detour)
+ 		if checked[realTag] {
+@@ -521,6 +571,9 @@
+ 		if !force && history != nil && time.Since(history.Time) < g.interval-C.TCPTimeout {
+ 			continue
+ 		}
++		if !force && len(members) >= 64 && healthy >= 2 && history == nil && !active[tag] && !active[realTag] && now.Before(g.retryWindows[realTag].due) {
++			continue
++		}
+ 		checked[realTag] = true
+ 		p, loaded := g.outbound.Outbound(realTag)
+ 		if !loaded {
+@@ -532,6 +585,9 @@
+ 			if testResult.err != nil {
+ 				g.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
+ 				g.history.DeleteURLTestHistory(realTag)
++				resultAccess.Lock()
++				failed[realTag] = true
++				resultAccess.Unlock()
+ 			} else {
+ 				g.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
+ 				g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+@@ -546,6 +602,15 @@
+ 		})
+ 	}
+ 	b.Wait()
++	if len(members) >= 64 && ctx.Err() == nil && g.ctx.Err() == nil {
++		for tag := range checked {
++			if failed[tag] {
++				g.retryWindows[tag] = g.retryWindows[tag].failed(now, g.interval)
++			} else {
++				delete(g.retryWindows, tag)
++			}
++		}
++	}
+ 	return result, nil
+ }
+ 
+--- a/dns/client.go
++++ b/dns/client.go
+@@ -6,6 +6,7 @@
+ 	"net"
+ 	"net/netip"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -32,6 +33,9 @@
+ var _ adapter.DNSClient = (*Client)(nil)
+ 
+ type Client struct {
++	warmMu             sync.Mutex
++	warmBusy           bool
++	warmNext           time.Time
+ 	ctx                context.Context
+ 	timeout            time.Duration
+ 	disableCache       bool
+@@ -184,7 +188,7 @@
+ 				}()
+ 			}
+ 		}
+-		response, ttl := c.loadResponse(question, transport)
++		response, ttl := c.loadResponse(question, transport, responseChecker == nil && options.RewriteTTL == nil && !clientSubnet.IsValid())
+ 		if response != nil {
+ 			logCachedResponse(c.logger, ctx, response, ttl)
+ 			response.Id = message.Id
+@@ -429,7 +433,7 @@
+ 	}
+ 	disableCache := c.disableCache || options.DisableCache
+ 	if !disableCache {
+-		cachedAddresses, err := c.questionCache(question, transport)
++		cachedAddresses, err := c.questionCache(question, transport, responseChecker == nil && options.RewriteTTL == nil && !options.ClientSubnet.IsValid())
+ 		if err != ErrNotCached {
+ 			return cachedAddresses, err
+ 		}
+@@ -450,8 +454,8 @@
+ 	return MessageToAddresses(response), nil
+ }
+ 
+-func (c *Client) questionCache(question dns.Question, transport adapter.DNSTransport) ([]netip.Addr, error) {
+-	response, _ := c.loadResponse(question, transport)
++func (c *Client) questionCache(question dns.Question, transport adapter.DNSTransport, warm bool) ([]netip.Addr, error) {
++	response, _ := c.loadResponse(question, transport, warm)
+ 	if response == nil {
+ 		return nil, ErrNotCached
+ 	}
+@@ -461,7 +465,7 @@
+ 	return MessageToAddresses(response), nil
+ }
+ 
+-func (c *Client) loadResponse(question dns.Question, transport adapter.DNSTransport) (*dns.Msg, int) {
++func (c *Client) loadResponse(question dns.Question, transport adapter.DNSTransport, warm bool) (*dns.Msg, int) {
+ 	var (
+ 		response *dns.Msg
+ 		loaded   bool
+@@ -517,6 +521,9 @@
+ 		}
+ 		nowTTL := max(int(expireAt.Sub(timeNow).Seconds()), 0)
+ 		response = response.Copy()
++		if warm && originTTL >= 30 && nowTTL > 0 && nowTTL <= 5 && len(response.Answer) > 0 && response.Rcode == dns.RcodeSuccess {
++			c.warm(question, transport, expireAt)
++		}
+ 		if originTTL > 0 {
+ 			duration := uint32(originTTL - nowTTL)
+ 			for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+@@ -704,3 +711,42 @@
+ 	}
+ 	return &response
+ }
++
++// Refresh hot positive answers only on the same encrypted transport.
++// Never hold up a client, extend an expired TTL or replace an answer on error.
++func (c *Client) warm(q dns.Question, t adapter.DNSTransport, expires time.Time) {
++	if !c.independentCache || t.Type() != "https" || (t.Tag() != "direct-doh" && t.Tag() != "secure") || (q.Qtype != dns.TypeA && q.Qtype != dns.TypeAAAA) || q.Qclass != dns.ClassINET {
++		return
++	}
++	c.warmMu.Lock()
++	if c.warmBusy || time.Now().Before(c.warmNext) {
++		c.warmMu.Unlock()
++		return
++	}
++	c.warmBusy = true
++	c.warmNext = time.Now().Add(6 * time.Second)
++	c.warmMu.Unlock()
++	go func() {
++		defer func() { c.warmMu.Lock(); c.warmBusy = false; c.warmMu.Unlock() }()
++		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
++		defer cancel()
++		msg := new(dns.Msg)
++		msg.SetQuestion(q.Name, q.Qtype)
++		r, err := c.Exchange(ctx, t, msg, adapter.DNSQueryOptions{DisableCache: true}, nil)
++		if err != nil || r == nil || r.Rcode != dns.RcodeSuccess || len(MessageToAddresses(r)) == 0 || r.Truncated {
++			return
++		}
++		ttl := uint32(86400)
++		for _, set := range [][]dns.RR{r.Answer, r.Ns, r.Extra} {
++			for _, rr := range set {
++				if rr.Header().Rrtype != dns.TypeOPT {
++					ttl = min(ttl, rr.Header().Ttl)
++				}
++			}
++		}
++		_, current, ok := c.transportCache.GetWithLifetime(transportCacheKey{Question: q, transportTag: t.Tag()})
++		if ok && current.Equal(expires) && time.Now().Before(expires) && ttl > 0 {
++			c.storeCache(t, q, r, ttl)
++		}
++	}()
++}

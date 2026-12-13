@@ -25,7 +25,7 @@ def main():
             if old.name!=view and re.fullmatch(r'overview(?:_[0-9a-f]{8})?\.js',old.name):old.unlink()
         for item in files.rglob('*'):item.chmod(0o755 if item.is_dir() else 0o644)
         (files/'etc/atlas').chmod(0o700);(files/'etc/atlas/state.json').chmod(0o600)
-        for path in ('etc/init.d/atlas','etc/uci-defaults/90-atlas','etc/hotplug.d/iface/95-atlas','usr/libexec/rpcd/atlas'):(files/path).chmod(0o755)
+        for path in ('etc/init.d/atlas','etc/init.d/atlas-dns-restore','etc/uci-defaults/90-atlas','etc/hotplug.d/iface/95-atlas','usr/libexec/rpcd/atlas'):(files/path).chmod(0o755)
         meta=files/'lib/apk/packages';meta.mkdir(parents=True,exist_ok=True)
         (meta/(name+'.conffiles')).write_text('/etc/atlas/state.json\n')
         state=files/'etc/atlas/state.json'

@@ -165,7 +165,7 @@ class PrivacyFeatures(unittest.TestCase):
     def test_blocked_domains_are_rejected_before_fakeip(self):
         s = state(); s['settings'].update(blocked_domains=['ads.example'], domains=['video.example'], fakeip=True)
         c = core.make_config(s); rules = c['dns']['rules']
-        self.assertEqual(rules[0], {'domain_suffix': ['ads.example'], 'action': 'reject'})
+        self.assertEqual(rules[0], {'domain_suffix': ['ads.example'], 'action': 'reject', 'no_drop': True})
         self.assertEqual(rules[1]['domain_suffix'], ['video.example'])
         self.assertEqual(rules[1]['server'], 'fakeip')
         self.assertEqual(c['dns']['servers'][-1]['type'], 'fakeip')

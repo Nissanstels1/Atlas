@@ -21,7 +21,7 @@ class BundleTests(unittest.TestCase):
         for arch in ['aarch64','x86_64']:
             for manager in ['opkg','apk']:
                 with self.subTest(arch=arch,manager=manager):
-                    raw=(ROOT/'dist'/('Atlas-0.30.0-'+arch+'-'+manager+'.run')).read_bytes()
+                    raw=(ROOT/'dist'/('Atlas-'+re.search(r'PKG_VERSION:=(\S+)',(ROOT/'Makefile').read_text())[1]+'-'+arch+'-'+manager+'.run')).read_bytes()
                     self.assertIn(hashlib.sha256(raw).hexdigest(),(ROOT/'install.sh').read_text())
                     header,payload=raw.split(b'\nexit 1\n',1)
                     header=header.decode()+'\nexit 1\n'

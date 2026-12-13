@@ -605,6 +605,18 @@ def active_sample_needs_check(sample, settings, now=None, pool_size=0):
     except (ValueError,TypeError,OverflowError,OSError):return True
 
 
+def traffic_quality():
+    try:
+        data=read_json(RUN/'traffic-quality.json',{})
+        now=time.monotonic()
+        return {k:v for k,v in data.items() if isinstance(v,dict) and 0<=now-v['at']<=180}
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):return {}
+
+
+def video_busy(quality):
+    return any(0<=time.monotonic()-q.get('video',-100)<=25 for q in quality.values())
+
+
 def remember_auto_history(proxies):
     """Keep recent distinct successful measurements in RAM for stable scoring.
 
@@ -619,6 +631,9 @@ def remember_auto_history(proxies):
         old=saved.get('samples',{}) if isinstance(saved,dict) and saved.get('generation')==generation else {}
         if not isinstance(old,dict):old={}
         output=dict(proxies);current={};changed=False
+        misses=saved.get('misses',{}) if old else {}
+        quality=traffic_quality()
+        new_misses={}
         for tag,entry in proxies.items():
             if not isinstance(tag,str) or not re.fullmatch(r'(?:[a-f0-9]{32}|section_[a-f0-9]{16}_[a-f0-9]{32})',tag):continue
             prior=old.get(tag,[])
@@ -630,10 +645,17 @@ def remember_auto_history(proxies):
                 if isinstance(sample.get('time'),str) and len(sample['time'])<=64 and type(sample.get('delay')) is int and 0<sample['delay']<=60000:
                     if not prior or prior[-1].get('time')!=sample['time']:
                         prior=(prior+[{'time':sample['time'],'delay':sample['delay']}])[-5:];changed=True
-                    output[tag]=dict(entry,history=prior)
+                    count=misses.get(tag,0)
+                    if count<0:count=-count
+                    elif prior!=old.get(tag):count=max(0,count-1)
+                    if count:new_misses[tag]=count
+                    output[tag]=dict(entry,history=prior,quality=quality.get(tag,{}),misses=count)
+            elif prior:
+                count=misses.get(tag,0)
+                new_misses[tag]=count if count<0 else -min(3,count+1)
             if prior:current[tag]=prior
         if set(current)!=set(old):changed=True
-        if changed:atomic(path,{'generation':generation,'samples':current})
+        if changed or misses!=new_misses:atomic(path,{'generation':generation,'samples':current,'misses':new_misses})
         return output
     except (OSError,ValueError,TypeError,OverflowError):return proxies
 
@@ -671,6 +693,9 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
         jitter = max(delays) - min(delays) if len(delays) > 1 else 0
         if settings['auto_strategy'] == 'slowest':
             score = -recent
+        elif settings['auto_strategy'] == 'smart':
+            from quality import score as smart_score
+            score=smart_score(delays,proxy.get('quality',{}),proxy.get('misses',0))
         elif settings['auto_strategy'] == 'stable':
             score = jitter * 2 + mean
         else:
@@ -682,6 +707,8 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
     favorite=settings.get('favorite_profile','')
     if favorite and any(item[4]==favorite for item in candidates):
         return favorite
+    if settings['auto_strategy']=='smart' and previous and any(x[4]==previous for x in candidates):
+        if video_busy({previous:proxies[previous].get('quality',{})}):return previous
     return rank_auto_candidates(candidates, settings, previous)
 
 
@@ -886,6 +913,9 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed):
 
 def watch_favorite_failure(stop,signal=None):
     """Pre-rank local measurements. Only probe on evidence of a failure."""
+    from quality import Traffic
+    meter=Traffic()
+    sample_at=0
     cached=None;stamp=None;plans={};refresh=0;retry={};next_attempt=0
     while True:
         try:
@@ -904,6 +934,14 @@ def watch_favorite_failure(stop,signal=None):
             now=time.monotonic()
             if now<next_attempt:continue
             events=signal.take() if signal else set()
+            if settings.get('auto_strategy')=='smart' and not events and now>=sample_at:
+                sample_at=now+10
+                try:
+                    rates=meter.observe(clash_request('GET','/connections',timeout=.5),now)
+                    if rates or (RUN/'traffic-quality.json').exists():
+                        if rates:atomic(RUN/'traffic-quality.json',rates)
+                        else:(RUN/'traffic-quality.json').unlink(missing_ok=True)
+                except (AtlasError,OSError,ValueError,TypeError,AttributeError,http.client.HTTPException):pass
             next_attempt=now+.8
             proxies=clash_request(timeout=2).get('proxies',{})
             if not plans or now>=refresh or any(proxies.get(tag,{}).get('now')!=v[0] for tag,v in plans.items()):
@@ -1088,7 +1126,7 @@ def quick_profiles(current, previous):
     favorite_change=favorite!=old['favorite_profile'] or settings['selected']!=old['selected']
     if favorite_change and settings['selected']=='auto' and 'proxy' not in live:
         raise AtlasError('Основная группа недоступна')
-    if settings['auto_strategy']=='stable':live=remember_auto_history(live)
+    if settings['auto_strategy'] in ('stable','smart'):live=remember_auto_history(live)
     deadline=time.monotonic()+2.5
     for tag,(members,native,policy) in groups.items():
         if tag not in changed and not favorite_change:continue
@@ -1133,7 +1171,7 @@ def automatic_select(current):
     custom = custom_auto_policy(settings)
     try:
         proxies = clash_request().get('proxies', {})
-        if settings['auto_strategy']=='stable':proxies=remember_auto_history(proxies)
+        if settings['auto_strategy'] in ('stable','smart'):proxies=remember_auto_history(proxies)
         groups = automatic_groups(current, nodes, proxies)
         # A running guarded engine has no native Auto member. After removing
         # the last favorite continue ranking until the next regular restart.
@@ -2713,7 +2751,7 @@ def public_srs_stats(items):
 
 def status_revision():
     parts=[]
-    for path in (STATE,CONFIG,RUN/'applied.json',RUN/'checks.json',RUN/'selftest.json',RUN/'adaptive-rules.json',RUN/'startup.json'):
+    for path in (STATE,CONFIG,RUN/'upgrade-info.json',RUN/'applied.json',RUN/'checks.json',RUN/'selftest.json',RUN/'adaptive-rules.json',RUN/'startup.json'):
         try:
             st=path.stat()
             parts.append((st.st_ino,st.st_mtime_ns,st.st_size))
@@ -2813,7 +2851,7 @@ def public_status():
             'auto_selection': read_json(RUN / 'auto-selection.json', {}),
             'startup': read_json(RUN/'startup.json',{}), 'last_start_failure': read_json(DATA/'last-start-failure.json',{}),
             'adaptive_proxy': {'active':adaptive['active'], 'healthy':adaptive['healthy'], 'suspended':adaptive['suspended'], 'count':len(adaptive['domains'])},
-            'watchdog': read_json(RUN / 'watchdog.json', {}), 'version': VERSION, 'autostart': os.name=='posix' and os.access('/etc/rc.d/S99atlas',os.X_OK)}
+            'upgrade_info':read_json(RUN/'upgrade-info.json',{}), 'watchdog': read_json(RUN / 'watchdog.json', {}), 'version': VERSION, 'autostart': os.name=='posix' and os.access('/etc/rc.d/S99atlas',os.X_OK)}
 
 
 def selftest(current):
@@ -3405,12 +3443,14 @@ def dispatch(method, args):
             return {'ok': True}
         elif method == 'action':
             operation = args.get('operation')
-            if operation not in ('refresh', 'refresh_lists', 'apply', 'start', 'stop', 'probe', 'privacy', 'selftest', 'geo_check', 'section_test'):
+            if operation not in ('refresh', 'refresh_lists', 'apply', 'start', 'stop', 'probe', 'privacy', 'selftest', 'geo_check', 'section_test', 'check_update', 'install_update'):
                 raise AtlasError('Неизвестная операция')
             sub_id = args.get('id', '')
             if operation == 'refresh_lists' and sub_id:
                 raise AtlasError('Обновление списков не принимает идентификатор подписки')
-            if operation == 'section_test':
+            if operation in ('check_update','install_update'):
+                if sub_id:raise AtlasError('Адрес обновления задаётся только в Atlas')
+            elif operation == 'section_test':
                 if not service_running() or not any(x['id'] == sub_id and x['enabled'] for x in current['settings']['sections']):
                     raise AtlasError('Для проверки выберите включённую секцию работающего Atlas')
             elif operation == 'geo_check':
@@ -3446,7 +3486,23 @@ def worker(job_id):
         try:
             op, current = job['operation'], state()
             message = 'Готово'
-            if op == 'section_test':
+            if op in ('check_update','install_update'):
+                import updater
+                try:
+                    if op=='check_update':
+                        latest=updater.latest()
+                        if latest!=VERSION:updater.manifest(latest,updater.platform())
+                        atomic(RUN/'upgrade-info.json',dict(version=latest,at=int(time.time())))
+                        message='Установлена актуальная версия' if latest==VERSION else 'Доступна подписанная версия '+latest
+                    else:
+                        info=read_json(RUN/'upgrade-info.json',{})
+                        if not 0<=time.time()-info.get('at',0)<3600:raise AtlasError('Сначала проверьте обновления')
+                        updater.install(info['version'],service_running())
+                        message='Обновление установлено. Обновите страницу.'
+                except updater.UpdateError as e:raise AtlasError(str(e))
+                except (OSError,ValueError,ImportError,http.client.HTTPException):
+                    raise AtlasError('Не удалось получить подписанный выпуск GitHub. Проверьте подключение и доступность файлов.')
+            elif op == 'section_test':
                 results = test_section(current, read_json(CONFIG,{}), job['subscription'], clash_request)
                 atomic(RUN / ('section-check-' + job['subscription'] + '.json'), results)
                 message = 'Замеры секции: доступны %d из %d' % (sum(isinstance(x,dict) and x.get('delay',0)>0 for x in results.values()),len(results))
@@ -3806,6 +3862,13 @@ def main():
         except AtlasError:
             pass
         if refresh_due(current):
+            if current['settings'].get('auto_strategy')=='smart' and video_busy(traffic_quality()):
+                pending=RUN/'video-refresh.json'
+                now=time.monotonic()
+                since=read_json(pending,{}).get('since',now)
+                if not pending.exists() or since>now:atomic(pending,{'since':now})
+                if now-since<600:return
+            (RUN/'video-refresh.json').unlink(missing_ok=True)
             try:
                 dispatch('action', {'operation': 'refresh', 'scheduled': True})
             except AtlasError:
