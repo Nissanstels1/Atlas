@@ -1,0 +1,35 @@
+name: Publish Atlas 0.31.0
+on:
+  push:
+    branches: [release/atlas-0.31.0]
+permissions:
+  contents: write
+concurrency: atlas-release-0310
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify release files
+        run: |
+          set -eu
+          mkdir publish
+          for folder in releases/atlas-0.31.0/*; do
+            cat "$folder"/part-* > "publish/$(basename "$folder")"
+          done
+          cmp install.sh publish/install.sh
+          cd publish
+          printf '302a300506032b657003210018885eafce9915ac6aa3542341b043f02183150db415848111e3164c482ae367' | xxd -r -p > "$RUNNER_TEMP/atlas.der"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/atlas.der" -keyform DER -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+          sha256sum -c SHA256SUMS
+          for pkg in *.run; do
+            grep -q "$(sha256sum "$pkg" | cut -d' ' -f1)" install.sh
+          done
+          for src in *.zip; do unzip -tq "$src"; done
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.31.0-beta publish/* --target a58f59d7ee1e56acce1ad0bac1f1415097c59f3b --prerelease --title 'Atlas 0.31.0 beta' --notes 'Умный выбор профилей, защита видеопотоков, предварительное обновление DNS, адаптивный автообход и проверка подписанных обновлений в LuCI. Перед установкой сохраните настройки. Умный выбор включается в фильтрах профилей.'
