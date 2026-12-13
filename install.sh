@@ -37,10 +37,10 @@ PY
 sh "$directory/repair.sh"
 
 # Install the verified live switching and adaptive routing update without changing network settings.
-ui_ref=ac1a1b9b2e242749fffec0e3546045b4ed20d122
+ui_ref=3b227d842979df1d9b0f6383b5faa4a33f63fd0d
 wget -q -O "$directory/ui-refresh.py" "https://raw.githubusercontent.com/Nissanstels1/Atlas/$ui_ref/atlas-openwrt/tools/install-ui-refresh.py"
 actual=$(sha256sum "$directory/ui-refresh.py" | awk '{print $1}')
-[ "$actual" = 'f982ae902808d608024d1dc1c7d941648c5efe5857a2b0a782c31726f9d835c4' ] || { echo 'Interface update checksum mismatch. Installation incomplete.'; exit 1; }
+[ "$actual" = '474ab0449d7db7ffa8cc8a2a78a12cd7a238c2b28405ba81eaa8dac18990f541' ] || { echo 'Interface update checksum mismatch. Installation incomplete.'; exit 1; }
 /usr/bin/python3 "$directory/ui-refresh.py" "$ui_ref"
 /usr/bin/python3 -c 'from pathlib import Path; p=Path("/tmp/luci-indexcache"); p.unlink() if p.is_file() else None'
 /etc/init.d/rpcd restart
