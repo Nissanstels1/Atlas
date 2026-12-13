@@ -1,0 +1,114 @@
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -259,7 +259,21 @@
+ 	return selected.(adapter.DirectRouteOutbound).NewDirectRouteConnection(metadata, routeContext, timeout)
+ }
+ 
++type retryWindow struct {
++	failures int
++	due      time.Time
++}
++
++// A group owns at most one entry per failed member. Never defer live
++// selections, manual checks or recovery when the group lacks alternatives.
++func (w retryWindow) failed(now time.Time, interval time.Duration) retryWindow {
++	w.failures = min(w.failures+1, 4)
++	w.due = now.Add(min(interval*time.Duration(1<<(w.failures-1)), 30*time.Minute))
++	return w
++}
++
+ type URLTestGroup struct {
++	retryWindows                 map[string]retryWindow
+ 	ctx                          context.Context
+ 	outbound                     adapter.OutboundManager
+ 	pause                        pause.Manager
+@@ -481,7 +495,7 @@
+ // URLTest is the Clash API's round: it does not wait for the selection, which may run a
+ // download test.
+ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
+-	result, err := g.urlTestRound(ctx, false)
++	result, err := g.urlTestRound(ctx, true)
+ 	g.requestUpdateCheck()
+ 	return result, err
+ }
+@@ -507,7 +521,43 @@
+ 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
+ 	checked := make(map[string]bool)
+ 	var resultAccess sync.Mutex
+-	for _, detour := range g.members {
++	members := g.members
++	active := make(map[string]bool)
++	if len(members) >= 64 {
++		for _, ob := range g.outbound.Outbounds() {
++			if sel, ok := ob.(*Selector); ok {
++				active[sel.Now()] = true
++			}
++		}
++		if ob := g.selectedOutboundTCP.Load(); ob != nil {
++			active[ob.Tag()] = true
++		}
++		if ob := g.selectedOutboundUDP.Load(); ob != nil {
++			active[ob.Tag()] = true
++		}
++		members = slices.Clone(members)
++		slices.SortStableFunc(members, func(a, b adapter.Outbound) int {
++			if active[a.Tag()] == active[b.Tag()] {
++				return 0
++			}
++			if active[a.Tag()] {
++				return -1
++			}
++			return 1
++		})
++	}
++	if g.retryWindows == nil {
++		g.retryWindows = make(map[string]retryWindow)
++	}
++	healthy := 0
++	now := time.Now()
++	for _, ob := range members {
++		if h := g.history.LoadURLTestHistory(RealTag(ob)); h != nil && now.Sub(h.Time) < 2*g.interval+C.TCPTimeout {
++			healthy++
++		}
++	}
++	failed := make(map[string]bool)
++	for _, detour := range members {
+ 		tag := detour.Tag()
+ 		realTag := RealTag(detour)
+ 		if checked[realTag] {
+@@ -521,6 +571,9 @@
+ 		if !force && history != nil && time.Since(history.Time) < g.interval-C.TCPTimeout {
+ 			continue
+ 		}
++		if !force && len(members) >= 64 && healthy >= 2 && history == nil && !active[tag] && !active[realTag] && now.Before(g.retryWindows[realTag].due) {
++			continue
++		}
+ 		checked[realTag] = true
+ 		p, loaded := g.outbound.Outbound(realTag)
+ 		if !loaded {
+@@ -532,6 +585,9 @@
+ 			if testResult.err != nil {
+ 				g.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
+ 				g.history.DeleteURLTestHistory(realTag)
++				resultAccess.Lock()
++				failed[realTag] = true
++				resultAccess.Unlock()
+ 			} else {
+ 				g.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
+ 				g.history.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+@@ -546,6 +602,15 @@
+ 		})
+ 	}
+ 	b.Wait()
++	if len(members) >= 64 && ctx.Err() == nil && g.ctx.Err() == nil {
++		for tag := range checked {
++			if failed[tag] {
++				g.retryWindows[tag] = g.retryWindows[tag].failed(now, g.interval)
++			} else {
++				delete(g.retryWindows, tag)
++			}
++		}
++	}
+ 	return result, nil
+ }
+ 

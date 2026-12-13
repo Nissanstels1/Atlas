@@ -10,7 +10,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 MAKEFILE = (ROOT / 'Makefile').read_text()
 VERSION = re.search(r'^PKG_VERSION:=(\d+\.\d+\.\d+)$', MAKEFILE, re.M).group(1) + '-' + re.search(r'^PKG_RELEASE:=(\d+)$', MAKEFILE, re.M).group(1)
-DEPS = 'luci-base, rpcd, python3-light, python3-logging, python3-urllib, python3-openssl, python3-uuid, python3-codecs, python3-cryptography, ca-bundle, sing-box, kmod-tun, kmod-nft-tproxy, kmod-nft-socket, kmod-nft-queue, firewall4, ip-full'
+DEPS = 'luci-base, rpcd, python3-light, python3-ctypes, python3-logging, python3-urllib, python3-openssl, python3-uuid, python3-codecs, python3-cryptography, ca-bundle, sing-box, kmod-tun, kmod-nft-tproxy, kmod-nft-socket, kmod-nft-queue, firewall4, ip-full'
 
 def tgz(entries):
     stream = io.BytesIO()
@@ -27,8 +27,12 @@ def tgz(entries):
             tar.addfile(info, io.BytesIO(data) if data is not None else None)
     return gzip.compress(stream.getvalue(), mtime=0)
 
+import json
+view=json.loads((ROOT/'root/usr/share/luci/menu.d/luci-app-atlas.json').read_bytes())['admin/services/atlas']['action']['path'].split('/')[-1]+'.js'
+assert (ROOT/'root/www/luci-static/resources/view/atlas'/view).read_bytes()==(ROOT/'root/www/luci-static/resources/view/atlas/overview.js').read_bytes()
 files = []
 for file in sorted((ROOT / 'root').rglob('*')):
+    if re.fullmatch(r'overview(?:_[0-9a-f]{8})?\.js',file.name) and file.name!=view:continue
     if '__pycache__' in file.parts or file.suffix == '.pyc':
         continue
     path = file.relative_to(ROOT / 'root').as_posix()

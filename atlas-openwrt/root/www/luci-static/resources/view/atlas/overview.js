@@ -5,7 +5,7 @@
 'require ui';
 
 var api = {
-    status: rpc.declare({ object: 'atlas', method: 'status', expect: {} }),
+    status: rpc.declare({ object: 'atlas', method: 'status', params:['revision','view'], expect: {} }),
     saveSubscription: rpc.declare({ object: 'atlas', method: 'save_subscription', params: ['id', 'name', 'url', 'enabled', 'headers', 'clear_headers'], expect: {} }),
     saveSubscriptionFilters: rpc.declare({ object: 'atlas', method: 'save_subscription_filters', params: ['id', 'countries', 'exclude_names'], expect: {} }),
     importProfiles: rpc.declare({ object: 'atlas', method: 'import_profiles', params: ['name', 'content', 'id'], expect: {} }),
@@ -380,6 +380,7 @@ return view.extend({
     handleReset: null,
     render: function(data) {
         this.data = data;
+        this.lastFullAt=Date.now();
         this.readonly = !L.hasViewPermission();
         this.root = node('div', 'atlas');
         this.draw();
@@ -387,13 +388,23 @@ return view.extend({
         poll.add(function() {
             if(document.hidden)return Promise.resolve();
             if(!self.busy() && self.lastStatusAt && Date.now()-self.lastStatusAt<8000)return Promise.resolve();
-            var status = self.requestStatus();
-            var monitor = self.tab === 'monitor' && !self.readonly ? self.requestMonitor().catch(function(e) {
+            var start=self.data,view=self.tab;
+            var partial=!self.busy() && start.revision && Date.now()-self.lastFullAt<60000;
+            var status=partial ? result(api.status(start.revision,view)).then(function(d){
+                if(!d.partial){self.lastFullAt=Date.now();return d;}
+                if(d.running!==start.running || (d.job || {}).status!==(start.job || {}).status)return self.requestStatus(true);
+                self.lastStatusAt=Date.now();
+                return Object.assign({},start,d);
+            }) : self.requestStatus();
+            var monitor = self.tab === 'monitor' && !self.readonly && (!self.monitor || Array.from(self.root.querySelectorAll('details')).some(function(el){return el.open;})) ? self.requestMonitor().catch(function(e) {
                 return { ok: true, available: false, message: e.message || 'Монитор недоступен', connections: [], rules: [] };
             }) : Promise.resolve(null);
             var sections=self.tab==='nodes' && !self.readonly ? self.requestLiveSections() : Promise.resolve(null);
             return Promise.all([status, monitor, sections]).then(function(values) {
+                if(self.data!==start || self.tab!==view)return;
                 var d = values[0];
+                if(d.partial && !self.offline && !values[1] && !values[2] &&
+                    JSON.stringify([start.job,start.runtime,start.auto_selection])===JSON.stringify([d.job,d.runtime,d.auto_selection]))return;
                 if (values[1]) self.monitor = values[1];
                 if (values[2]) self.liveSections=values[2].sections || [];
                 var previous = self.data.job || {};
@@ -436,7 +447,7 @@ return view.extend({
         var self = this;
         return result(api.action(operation, id || '')).then(function() { return self.reload(); });
     },
-    requestStatus: function(fresh){var self=this;if(fresh && self.statusRequest)return self.statusRequest.catch(function(){}).then(function(){return self.requestStatus();});if(!self.statusRequest)self.statusRequest=result(api.status()).then(function(d){self.lastStatusAt=Date.now();return d;}).finally(function(){self.statusRequest=null;});return self.statusRequest;},
+    requestStatus: function(fresh){var self=this;if(fresh && self.statusRequest)return self.statusRequest.catch(function(){}).then(function(){return self.requestStatus();});if(!self.statusRequest)self.statusRequest=result(api.status()).then(function(d){self.lastFullAt=self.lastStatusAt=Date.now();return d;}).finally(function(){self.statusRequest=null;});return self.statusRequest;},
     requestMonitor: function() {
         var self = this;
         if (!self.monitorRequest) self.monitorRequest = result(api.monitor()).finally(function() { self.monitorRequest = null; });

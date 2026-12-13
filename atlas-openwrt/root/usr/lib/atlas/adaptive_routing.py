@@ -594,6 +594,8 @@ class AdaptiveWorker:
         self.monitor_thread=None
         self.pending=set()
         self.lookups=deque()
+        self.fail_sites={}
+        self.pause_until=0
         self.completed=queue.Queue(maxsize=2)
 
     def offer(self, line):
@@ -685,17 +687,29 @@ class AdaptiveWorker:
         finally:
             self.completed.put_nowait((host,address,success))
 
+    def _burst(self,host,now):
+        # Pause new automatic routes only, never disturb active connections.
+        if now<self.pause_until:return True
+        self.fail_sites={k:t for k,t in self.fail_sites.items() if now-t<12}
+        self.fail_sites['.'.join(host.split('.')[-2:])]=now
+        if len(self.fail_sites)<4:return False
+        self.fail_sites.clear()
+        self.pause_until=now+45
+        return True
+
     def _schedule(self, host, address, stalled):
         if not host or host in self.pending or host in self.policy.active:return
         # Reject bursts before an expensive external SRS lookup. The policy
         # owner is the only thread reserving slots. Keep denied names out
         # of the network probe budget, but bound their match work as well.
         now=self.policy.now()
+        if now<self.pause_until:return
         if now-self.policy.last_probe.get(host,-float('inf'))<self.policy.cooldown:return
         while self.lookups and now-self.lookups[0]>=60:self.lookups.popleft()
         if len(self.lookups)>=self.policy.max_probes*2:return
         self.lookups.append(now)
         if not self._allowed(host,address):return
+        if self._burst(host,now):return
         synthetic='connection: open connection to '+host+':443 using outbound/direct[direct]: observed'
         if self.policy.reserve(synthetic,minimum_failures=1)!=host:return
         self.pending.add(host)
@@ -787,7 +801,7 @@ class AdaptiveWorker:
 
     def _refresh_one(self):
         now=self.policy.now()
-        if self.pending or not self.queue.empty() or now<self.next_check:return
+        if self.pending or not self.queue.empty() or now<max(self.next_check,self.pause_until):return
         host=min(self.due,key=self.due.get,default=None)
         if not host or self.due[host]>now or host not in self.policy.active:return
         self.next_check=now+60
@@ -837,7 +851,7 @@ class AdaptiveWorker:
                     self.pending.discard(host)
                     if len(completed)==4:
                         self._finish_refresh(host,success)
-                    elif success and not self.stop.is_set() and self._allowed(host,address):
+                    elif success and self.policy.now()>=self.pause_until and not self.stop.is_set() and self._allowed(host,address):
                         if self.policy.activate(host) and self.recheck:
                             self.dirty=True
                             self.promoted.discard(host)

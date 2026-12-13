@@ -50,7 +50,7 @@ ADBLOCK_PRESETS = {
     'peter': 'https://pgl.yoyo.org/as/serverlist.php?hostformat=nohtml&showintro=0',
     'hagezi': 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt',
 }
-METHODS = {'status': {}, 'save_subscription': {'id': '', 'name': '', 'url': '', 'enabled': True, 'headers': '', 'clear_headers': False},
+METHODS = {'status': {'revision':'','view':''}, 'save_subscription': {'id': '', 'name': '', 'url': '', 'enabled': True, 'headers': '', 'clear_headers': False},
            'save_subscription_filters': {'id':'', 'countries':[], 'exclude_names':[]},
            'import_subscriptions': {'items': []},
            'import_profiles': {'name': '', 'content': '', 'id': ''},
@@ -829,26 +829,42 @@ def try_reserve(current,groups,plans,active,url,stop,observed=None):
     # Confirm the failure first. Missing history and controller errors are
     # inconclusive, and must never alone trigger a switch.
     if reserve_check(active,url) is not False:return True
+    from concurrent.futures import ThreadPoolExecutor
+    pool=ThreadPoolExecutor(max_workers=2)
+    try:
+        return race_reserves(pool,current,groups,plans,active,url,stop,observed)
+    finally:
+        pool.shutdown(wait=False,cancel_futures=True)
+
+
+def race_reserves(pool,current,groups,plans,active,url,stop,observed):
+    from concurrent.futures import as_completed
     checked={}
     observed=observed or {}
     missing=active in observed and not observed[active].get('history')
     for tag,(members,native,policy) in groups.items():
         previous,choices=plans.get(tag,(None,[]))
         if previous!=active or policy['urltest_url']!=url:continue
-        for key in choices:
+        def results():
+            jobs={}
+            for key in choices[:2]:
+                if stop.is_set():return
+                if key not in checked:
+                    if len(checked)>=4:continue
+                    history=observed.get(key,{}).get('history') or []
+                    sample=history[-1] if history else {}
+                    if missing and fresh_auto_sample(sample,policy):
+                        stamp=datetime.datetime.fromisoformat(sample['time'].replace('Z','+00:00')).timestamp()
+                        if 0<=time.time()-stamp<=60:
+                            checked[key]=sample['delay']
+                    if key not in checked:checked[key]=pool.submit(reserve_check,key,url)
+                value=checked[key]
+                if hasattr(value,'result'):jobs[value]=key
+                else:yield key,value
+            for future in as_completed(jobs):
+                yield jobs[future],future.result()
+        for key,delay in results():
             if stop.is_set():return False
-            if key not in checked:
-                if len(checked)>=4:return False
-                # A recent successful native test is stronger than repeating
-                # a manual delay test (some engines reject local test URLs).
-                history=observed.get(key,{}).get('history') or []
-                sample=history[-1] if history else {}
-                recent=False
-                if missing and fresh_auto_sample(sample,policy):
-                    stamp=datetime.datetime.fromisoformat(sample['time'].replace('Z','+00:00')).timestamp()
-                    recent=0<=time.time()-stamp<=60
-                checked[key]=sample['delay'] if recent else reserve_check(key,url)
-            delay=checked[key]
             if not delay:continue
             if (policy['max_ping_ms'] and delay>policy['max_ping_ms']) or (policy['min_ping_ms'] and delay<policy['min_ping_ms']):continue
             with locked():
@@ -2695,7 +2711,32 @@ def public_srs_stats(items):
     return stats
 
 
+def status_revision():
+    parts=[]
+    for path in (STATE,CONFIG,RUN/'applied.json',RUN/'checks.json',RUN/'selftest.json',RUN/'adaptive-rules.json',RUN/'startup.json'):
+        try:
+            st=path.stat()
+            parts.append((st.st_ino,st.st_mtime_ns,st.st_size))
+        except OSError:parts.append(None)
+    return hashlib.sha256(repr(parts).encode()).hexdigest()[:24]
+
+
+def status_update(revision,view):
+    if not revision or revision!=status_revision():return public_status()
+    job=active_job()
+    running=service_running()
+    reply={'ok':True,'partial':True,'revision':revision,'running':running,'job':job}
+    if running and view in ('overview','nodes'):
+        # The controller owns live measurements. Only caller-visible fields
+        # are returned, never full outbounds, endpoint credentials or headers.
+        nodes=all_nodes(state(),copy_nodes=False)
+        reply['runtime']=runtime_status(nodes,True)
+        reply['auto_selection']=read_json(RUN/'auto-selection.json',{})
+    return reply
+
+
 def public_status():
+    revision=status_revision()
     current = state()
     running = service_running()
     # Status projects scalar metadata and measurements; no outbound is edited
@@ -2761,7 +2802,7 @@ def public_status():
         parsed = urlsplit(source['url'])
         source['url'] = source['url'] if parsed.scheme == 'file' else '%s://%s/[saved]' % (parsed.scheme, parsed.hostname)
     adaptive=adaptive_status(running,current['settings'])
-    return {'ok': True, 'running': running, 'engine': engine_version(), 'engine_features': __import__('engine_features').capabilities(BINARY),
+    return {'ok': True, 'revision':revision, 'running': running, 'engine': engine_version(), 'engine_features': __import__('engine_features').capabilities(BINARY),
             'subscriptions': subscriptions, 'nodes': nodes, 'interfaces': sorted(system_interfaces()), 'settings': public_settings,
             'srs_stats': public_srs_stats(current['settings'].get('remote_lists',[])),
             'runtime': runtime_status(raw_nodes, running), 'eligible_count': len(eligible),
@@ -2860,7 +2901,7 @@ def selftest(current):
 
 def dispatch(method, args):
     if method == 'status':
-        return public_status()
+        return status_update(args.get('revision'),args.get('view'))
     if method == 'monitor':
         return runtime_monitor()
     if method == 'adaptive_list':
@@ -3431,13 +3472,25 @@ def worker(job_id):
                 nodes = filter_nodes(all_nodes(current), current['settings'], validated=True)
                 if not nodes:
                     raise AtlasError('Нет узлов для проверки')
-                checks = read_json(RUN / 'checks.json', {})
+                valid={n['key'] for n in all_nodes(current,copy_nodes=False)}
+                checks={k:v for k,v in read_json(RUN/'checks.json',{}).items() if k in valid}
+                active=set()
+                if service_running():
+                    try:
+                        live=clash_request().get('proxies',{})
+                        active={live.get(tag,{}).get('now') for tag in automatic_groups(current,nodes,live)}
+                    except (AtlasError,OSError,ValueError,http.client.HTTPException):pass
+                favorite=current['settings'].get('favorite_profile')
+                nodes.sort(key=lambda n:(n['key'] not in active,n['key']!=favorite))
+                flush_at=0
                 concurrency = probe_workers()
                 failures = 0
                 for index, (n, result) in enumerate(probe_batch(
                         nodes, lambda node: probe(node, settings=current['settings']), concurrency)):
                     checks[n['key']] = result
                     failures += not result.get('ok', False)
+                    if index+1<len(nodes) and time.monotonic()<flush_at:continue
+                    flush_at=time.monotonic()+1
                     atomic(RUN / 'checks.json', checks)
                     job['completed'] = index + 1
                     job['total'] = len(nodes)

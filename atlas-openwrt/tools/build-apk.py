@@ -17,6 +17,12 @@ def main():
     output=dist/(name+'-'+version+'-r'+release+'.apk')
     with tempfile.TemporaryDirectory(prefix='atlas-apk-') as tmp:
         base=Path(tmp);files=base/'files';shutil.copytree(ROOT/'root',files,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        import json
+        view=json.loads((files/'usr/share/luci/menu.d/luci-app-atlas.json').read_bytes())['admin/services/atlas']['action']['path'].split('/')[-1]+'.js'
+        views=files/'www/luci-static/resources/view/atlas'
+        assert (views/view).read_bytes()==(views/'overview.js').read_bytes()
+        for old in views.glob('overview*.js'):
+            if old.name!=view and re.fullmatch(r'overview(?:_[0-9a-f]{8})?\.js',old.name):old.unlink()
         for item in files.rglob('*'):item.chmod(0o755 if item.is_dir() else 0o644)
         (files/'etc/atlas').chmod(0o700);(files/'etc/atlas/state.json').chmod(0o600)
         for path in ('etc/init.d/atlas','etc/uci-defaults/90-atlas','etc/hotplug.d/iface/95-atlas','usr/libexec/rpcd/atlas'):(files/path).chmod(0o755)
