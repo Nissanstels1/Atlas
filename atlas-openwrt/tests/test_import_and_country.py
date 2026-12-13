@@ -177,6 +177,7 @@ class ImportAndCountry(unittest.TestCase):
         node = core.all_nodes(current)[0]
         sid = 'a' * 16
         current['settings'].update(fetch_lists_via_proxy=True, fetch_lists_section=sid,
+            adaptive_proxy_enabled=True, adaptive_proxy_section=sid,
             sections=[dict(id=sid, name='List-only', policy='proxy', pool='b'*16,
                            domains=[], cidrs=[], source_ips=[], source_interfaces=['br-lan'])],
             remote_lists=[dict(name='source', url='https://example.org/list.txt',
@@ -198,6 +199,8 @@ class ImportAndCountry(unittest.TestCase):
         self.assertEqual(captured[0]['inbounds'][0]['type'], 'mixed')
         self.assertFalse(any(o['tag'].startswith('pool_') for o in captured[0]['outbounds']))
         self.assertEqual(current['settings']['sections'][0]['pool'], 'b'*16)
+        self.assertTrue(current['settings']['adaptive_proxy_enabled'])
+        self.assertEqual(current['settings']['adaptive_proxy_section'], sid)
 
     def test_new_import_method_is_administrator_only(self):
         acl = json.loads((Path(__file__).resolve().parents[1] / 'root/usr/share/rpcd/acl.d/atlas.json').read_text())['luci-app-atlas']

@@ -516,6 +516,34 @@ def active_api_config():
         raise
 
 
+class EngineLogLimiter:
+    """Coalesce bursts without filtering the adaptive observer's input."""
+    def __init__(self):
+        self.buckets={}
+        self.until=0
+
+    def filter(self,line,now):
+        summary=b''
+        if now>=self.until:
+            count=sum(max(0,n-2) for n in self.buckets.values())
+            if count:summary=b'Atlas: %d repeated DNS or dial errors in previous interval\n'%count
+            self.buckets.clear()
+            self.until=now+60
+        if b'ERROR' not in line[:128] or b'panic:' in line:return summary+line
+        if b'NXDOMAIN' in line:
+            match=re.search(rb'(?:lookup |lookup failed for |exchange failed for )([a-zA-Z0-9.-]{1,253})(?:[ :]|$)',line)
+            if not match:return summary+line
+            key=(b'dns',match.group(1).lower())
+        elif b'connection: open connection to ' in line and b'i/o timeout' in line:
+            match=re.search(rb'open connection to ([^ ]{1,270}) using (outbound/[^ ]{1,128})',line)
+            if not match:return summary+line
+            key=match.groups()
+        else:return summary+line
+        if key not in self.buckets and len(self.buckets)>=256:return summary+line
+        n=self.buckets[key]=self.buckets.get(key,0)+1
+        return summary+line if n<=2 else summary
+
+
 def clash_request(method='GET', path='/proxies', body=None, timeout=2):
     """Talk only to Atlas' loopback Clash API; never expose the token over RPC."""
     active = active_api_config()
@@ -697,12 +725,26 @@ def automatic_select_from_worker(stop):
 
 def watch_favorite_failure(stop):
     """React to an engine-reported failure without re-running the whole pool."""
-    next_attempt=0
+    next_attempt=0; cached=None; stamp=None
     while not stop.wait(5):
         try:
             if time.monotonic()<next_attempt:continue
-            current=state()
-            if not current['settings'].get('favorite_profile'):continue
+            info=STATE.stat() if STATE.exists() else None
+            latest=(info.st_ino,info.st_mtime_ns) if info else None
+            if cached is None or latest!=stamp:
+                snapshot=state()
+                settings=snapshot['settings']
+                cached={}
+                if settings.get('favorite_profile'):
+                    cached={'settings':{k:settings[k] for k in ('selected','favorite_profile','section_choices','urltest_url')},
+                            'subscriptions':[{'id':sub['id'],'enabled':sub.get('enabled',True)} for sub in snapshot['subscriptions']]}
+                    cached['settings']['sections']=[{k:section[k] for k in
+                        ('id','enabled','urltest_url','udp_over_tcp','udp_over_tcp_version')}
+                        for section in settings['sections'] if not section.get('outbound_config')]
+                del snapshot,settings
+                stamp=latest
+            if not cached:continue
+            current=cached
             proxies=clash_request(timeout=2).get('proxies',{})
             if not favorite_failure_observed(current,proxies):continue
             next_attempt=time.monotonic()+20
@@ -725,6 +767,184 @@ def bootstrap_auto_selection(stop):
             continue
 
 
+def automatic_groups(current, nodes, proxies):
+    settings = current['settings']
+    groups = {}
+    if settings['selected'] == 'auto':
+        groups['proxy'] = (nodes, 'auto', settings)
+    for sub in current.get('subscriptions', []):
+        tag = 'pool_' + sub['id']
+        if sub.get('enabled', True) and tag in proxies and tag not in settings.get('section_choices', {}):
+            groups[tag] = ([n for n in nodes if n['key'].startswith(sub['id'])], 'auto_' + sub['id'], settings)
+    for section in settings['sections']:
+        tag='section_'+section['id']+'_control'
+        if section['enabled'] and not section['outbound_config'] and tag in proxies and tag not in settings.get('section_choices',{}):
+            members=[n for n in nodes if (not section.get('pools') or n['key'][:16] in section['pools']) and (not section['pool'] or n['key'].startswith(section['pool']))]
+            prefix=section_node_prefix(section,settings)
+            if prefix:
+                members=[dict(n,key=prefix+n['key']) for n in members]
+            policy=dict(settings)
+            for field in ('urltest_fallbacks','urltest_download_check','urltest_download_url','site_checks'):
+                policy[field]=section.get(field, [] if field=='urltest_fallbacks' else 'default' if field=='urltest_download_check' else '')
+            if prefix:
+                policy['urltest_fallbacks']=[prefix+key for key in policy['urltest_fallbacks']]
+                if policy.get('favorite_profile'):policy['favorite_profile']=prefix+policy['favorite_profile']
+            if section['auto_interval_seconds'] is not None:
+                policy['auto_interval_seconds']=section['auto_interval_seconds']
+            if section['auto_tolerance_ms'] is not None:
+                policy['auto_tolerance_ms']=section['auto_tolerance_ms']
+            if section.get('urltest_url'):
+                policy['urltest_url']=section['urltest_url']
+            groups[tag]=(members, 'section_'+section['id']+'_auto', policy)
+    return groups
+
+
+def comparable_routes(config):
+    """Compare loaded routes and members, ignoring live selection and favorite order."""
+    outputs={}
+    for entry in config['outbounds']:
+        tag=entry['tag']
+        if tag.startswith('atlas_guard_') and entry['type']=='block':continue
+        item=dict(entry)
+        if item['type']=='selector':item.pop('default',None)
+        if item['type'] in ('selector','urltest'):
+            item['outbounds']=sorted(item['outbounds'])
+        outputs[tag]=item
+    return config['route'],config['dns'],outputs
+
+
+def commit_selection(current, wire, live, targets, defaults):
+    """Run under locked(). Compensate even a PUT whose reply was lost."""
+    previous={}
+    for tag,key in targets.items():
+        entry=live.get(tag,{})
+        old=entry.get('now')
+        members=entry.get('all',[])
+        if not old or old not in members or key not in members:
+            raise AtlasError('Состав группы изменился. Обновите список профилей.')
+        if old!=key:previous[tag]=old
+    changes={}
+    if defaults:
+        updated=copy.deepcopy(wire)
+        for out in updated['outbounds']:
+            tag=out['tag']
+            if tag in defaults:
+                _,body=wire_request(wire,'/proxies/'+tag,{'name':defaults[tag]})
+                out['default']=body['name']
+        if updated!=wire:
+            changes[CONFIG]=updated
+            directory=stored_config_dir(current['settings'])
+            for name in ('active.json','last-good.json'):
+                path=directory/name
+                if not path.is_file():continue
+                saved=read_json(path,{})
+                for out in saved.get('outbounds',[]):
+                    tag=out['tag']
+                    if tag not in defaults:continue
+                    desired=defaults[tag]
+                    if desired not in out.get('outbounds',[]):raise AtlasError('Обновите состав профилей.')
+                    out['default']=desired
+                changes[path]=saved
+    changes[STATE]=current
+    originals={p:p.read_bytes() if p.exists() else None for p in changes}
+    attempted=[];written=[]
+    try:
+        for tag in previous:
+            attempted.append(tag)
+            clash_request('PUT','/proxies/'+tag,{'name':targets[tag]})
+        if attempted:
+            actual=clash_request().get('proxies',{})
+            if any(actual.get(tag,{}).get('now')!=targets[tag] for tag in attempted):
+                raise AtlasError('Движок не подтвердил выбор сервера')
+        for path,value in changes.items():
+            atomic(path,value)
+            written.append(path)
+    except Exception as exc:
+        failed=False
+        for path in reversed(written):
+            try:
+                if originals[path] is None:path.unlink(missing_ok=True)
+                else:atomic_bytes(path,originals[path])
+            except OSError:failed=True
+        for tag in reversed(attempted):
+            try:clash_request('PUT','/proxies/'+tag,{'name':previous[tag]})
+            except Exception:failed=True
+        if failed:raise AtlasError('Не удалось подтвердить откат. Проверьте активные профили.') from exc
+        raise AtlasError('Переключение не подтверждено. Восстановлен прежний выбор.') from exc
+    return {'ok':True,'switched':True,'changed_groups':len(previous),'selections':targets}
+
+
+def quick_profiles(current, previous):
+    """Only live selector changes. Never apply unrelated pending edits."""
+    settings=current['settings']
+    old=previous['settings']
+    nodes=selection_nodes(current,validated=True)
+    favorite=settings['favorite_profile']
+    if favorite and favorite!=old['favorite_profile'] and not any(n['key']==favorite for n in nodes):
+        raise AtlasError('Профиль отсутствует или исключён фильтром')
+    if not service_running():
+        atomic(STATE,current)
+        return {'ok':True,'switched':False}
+    wire=active_api_config()
+    active=normalized_config(wire)
+    desired=make_config(copy.deepcopy(current))
+    if not wire or comparable_routes(active)!=comparable_routes(desired):
+        raise AtlasError('Состав профилей или маршруты изменились. Сначала примените настройки в обзоре.')
+    live=clash_request().get('proxies',{})
+    groups=automatic_groups(current,nodes,live)
+    outputs={out['tag']:out for out in active['outbounds']}
+    targets={};defaults={}
+    choices=settings['section_choices']
+    changed={t for t in set(choices)|set(old['section_choices']) if choices.get(t)!=old['section_choices'].get(t)}
+    valid={'section_'+sec['id']+'_control' for sec in settings['sections']
+           if sec['enabled'] and sec['policy']=='proxy' and not sec['outbound_config']}
+    if not changed<=valid:raise AtlasError('Выберите профиль в работающей секции')
+    for tag in changed:
+        if tag in choices:
+            key=choices[tag]
+            if not re.fullmatch(r'(?:section_[a-f0-9]{16}_)?[a-f0-9]{32}',key) or key not in outputs.get(tag,{}).get('outbounds',[]):
+                raise AtlasError('Профиль не входит в секцию')
+            targets[tag]=defaults[tag]=key
+        elif tag not in groups:raise AtlasError('Секция недоступна')
+    favorite_change=favorite!=old['favorite_profile'] or settings['selected']!=old['selected']
+    if favorite_change and settings['selected']=='auto' and 'proxy' not in live:
+        raise AtlasError('Основная группа недоступна')
+    if settings['auto_strategy']=='stable':live=remember_auto_history(live)
+    deadline=time.monotonic()+2.5
+    for tag,(members,native,policy) in groups.items():
+        if tag not in changed and not favorite_change:continue
+        candidate=policy['favorite_profile']
+        if candidate and tag not in changed and not any(n['key']==candidate for n in members):continue
+        if policy.get('site_checks') or policy.get('urltest_download_check')=='custom':
+            return None  # Advanced proof policies still require the normal apply flow.
+        entry=live.get(tag,{})
+        guarded=native not in entry.get('all',[])
+        prior=entry.get('now')
+        if not custom_auto_policy(settings) and not guarded:
+            key=native
+        else:
+            if candidate and tag not in changed:
+                history=live.get(candidate,{}).get('history') or []
+                if not history or not fresh_auto_sample(history[-1],policy):
+                    remaining=deadline-time.monotonic()
+                    if remaining<.5:raise AtlasError('Не все секции успели проверить профиль. Текущий выбор сохранён.')
+                    query=urlencode({'url':policy.get('urltest_url') or settings['urltest_url'],'timeout':min(2000,int(1000*remaining)-250)})
+                    try:
+                        delay=clash_request('GET','/proxies/'+candidate+'/delay?'+query,timeout=remaining).get('delay')
+                    except (AtlasError,OSError,ValueError,http.client.HTTPException):
+                        delay=None
+                    if type(delay) is not int or not 0<delay<=60000:
+                        raise AtlasError('Профиль не ответил на проверку. Текущий выбор сохранён.')
+                    live[candidate]={'history':[{'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'delay':delay}]}
+            key=auto_choice(members,policy,live,previous=prior)
+            if not key or (candidate and tag not in changed and key!=candidate):
+                raise AtlasError('Нет подходящего замера с учётом фильтров. Текущий выбор сохранён.')
+        targets[tag]=key
+        if tag in changed or (tag=='proxy' and old['selected']!='auto'):
+            defaults[tag]='policy-block' if guarded else native
+    return commit_selection(current,wire,live,targets,defaults)
+
+
 def automatic_select(current):
     """Select each active pool independently; fail closed without qualifying evidence."""
     settings = current['settings']
@@ -735,33 +955,12 @@ def automatic_select(current):
     try:
         proxies = clash_request().get('proxies', {})
         if settings['auto_strategy']=='stable':proxies=remember_auto_history(proxies)
-        groups = {}
-        if settings['selected'] == 'auto':
-            groups['proxy'] = (nodes, 'auto', settings)
-        for sub in current.get('subscriptions', []):
-            tag = 'pool_' + sub['id']
-            if sub.get('enabled', True) and tag in proxies and tag not in settings.get('section_choices', {}):
-                groups[tag] = ([n for n in nodes if n['key'].startswith(sub['id'])], 'auto_' + sub['id'], settings)
-        for section in settings['sections']:
-            tag='section_'+section['id']+'_control'
-            if section['enabled'] and not section['outbound_config'] and tag in proxies and tag not in settings.get('section_choices',{}):
-                members=[n for n in nodes if (not section.get('pools') or n['key'][:16] in section['pools']) and (not section['pool'] or n['key'].startswith(section['pool']))]
-                prefix=section_node_prefix(section,settings)
-                if prefix:
-                    members=[dict(n,key=prefix+n['key']) for n in members]
-                policy=dict(settings)
-                for field in ('urltest_fallbacks','urltest_download_check','urltest_download_url','site_checks'):
-                    policy[field]=section.get(field, [] if field=='urltest_fallbacks' else 'default' if field=='urltest_download_check' else '')
-                if prefix:
-                    policy['urltest_fallbacks']=[prefix+key for key in policy['urltest_fallbacks']]
-                    if policy.get('favorite_profile'):policy['favorite_profile']=prefix+policy['favorite_profile']
-                if section['auto_interval_seconds'] is not None:
-                    policy['auto_interval_seconds']=section['auto_interval_seconds']
-                if section['auto_tolerance_ms'] is not None:
-                    policy['auto_tolerance_ms']=section['auto_tolerance_ms']
-                if section.get('urltest_url'):
-                    policy['urltest_url']=section['urltest_url']
-                groups[tag]=(members, 'section_'+section['id']+'_auto', policy)
+        groups = automatic_groups(current, nodes, proxies)
+        # A running guarded engine has no native Auto member. After removing
+        # the last favorite continue ranking until the next regular restart.
+        if not custom and any(native not in proxies[tag].get('all', [native])
+                              for tag, (_,native,_) in groups.items() if tag in proxies):
+            custom=True
         sites=None
         if any(policy.get('site_checks') for _,_,policy in groups.values()):
             site_path=RUN/'site-proofs.json'
@@ -2571,8 +2770,27 @@ def dispatch(method, args):
         elif method == 'section_select':
             if not service_running():
                 raise AtlasError('Запустите Atlas')
-            choose_section(current, read_json(CONFIG,{}), args.get('id'), args.get('group'), args.get('member'), clash_request)
             active = read_json(CONFIG,{})
+            def switch(method,path,body):
+                # choose_section validates ownership and membership before this
+                # callback. Auto on a guarded selector would otherwise select
+                # policy-block until the next minute's scheduled job.
+                tag=args.get('group')
+                if body['name']=='section_'+str(args.get('id'))+'_auto' and tag=='section_'+str(args.get('id'))+'_control':
+                    section=next((x for x in current['settings']['sections'] if x['id']==args.get('id')),None)
+                    if section and not section['outbound_config']:
+                        preview=copy.deepcopy(current)
+                        preview['settings']['section_choices'].pop(tag,None)
+                        live=clash_request().get('proxies',{})
+                        if tag in live and (custom_auto_policy(preview['settings']) or body['name'] not in live[tag].get('all',[])):
+                            nodes=filter_nodes(all_nodes(preview),preview['settings'])
+                            members,_,policy=automatic_groups(preview,nodes,live)[tag]
+                            key=None
+                            if not policy.get('site_checks') and policy.get('urltest_download_check')!='custom':
+                                key=auto_choice(members,policy,live,previous=live[tag].get('now'))
+                            body={'name':key if key and key in live[tag].get('all',[]) else 'policy-block'}
+                return clash_request(method,path,body)
+            choose_section(current,active,args.get('id'),args.get('group'),args.get('member'),switch)
             for out in active.get('outbounds',[]):
                 if out.get('tag') == args.get('group'):
                     out['default'] = args.get('member')
@@ -2839,6 +3057,15 @@ def dispatch(method, args):
         elif method == 'save_settings':
             previous = copy.deepcopy(current)
             submitted = copy.deepcopy(args.get('settings', {}))
+            if set(submitted)=={'quick_favorite'}:
+                key=submitted['quick_favorite']
+                current['settings']=validate_settings(dict(current['settings'],favorite_profile=key,
+                    selected='auto' if key else current['settings']['selected']))
+                result=quick_profiles(current,previous)
+                if result is not None:return result
+                atomic(STATE,current)
+                return {'ok':True,'needs_apply':True}
+            quick_section=submitted.pop('apply_selection',False) is True
             # Library content is read on demand by an administrator. Routine
             # status polling returns metadata only, never megabytes of text.
             if set(submitted)=={'catalogue_read'}:
@@ -2936,6 +3163,11 @@ def dispatch(method, args):
             current['settings'] = validate_settings(submitted)
             if all_nodes(current):
                 selection_nodes(current)
+            if quick_section and previous['settings']['section_choices']!=current['settings']['section_choices'] and not catalogue_files:
+                without_choices=dict(current['settings'],section_choices=previous['settings']['section_choices'])
+                if without_choices==previous['settings'] and service_running():
+                    result=quick_profiles(current,previous)
+                    if result is not None:return result
             if any(x['outbound_config'] or x['mixed_proxy']['enabled'] for x in current['settings']['sections']):
                 # Validate expert graphs with the real engine before changing saved state.
                 check(make_config(current, tun=False))
@@ -3165,7 +3397,8 @@ def supervise_engine():
                 verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'])
                 stalled_verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True)
                 adaptive_worker=AdaptiveWorker(RUN/'adaptive-rules.json',adaptive_settings,verifier,suppressed=adaptive_suppressed,
-                    connection_snapshot=lambda:clash_request('GET','/connections',timeout=2),stall_verifier=stalled_verifier)
+                    connection_snapshot=lambda:clash_request('GET','/connections',timeout=2),stall_verifier=stalled_verifier,
+                    retry_connection=lambda ident:clash_request('DELETE','/connections/'+ident,timeout=1))
         dns_inbound=next((x for x in config.get('inbounds',[]) if x.get('tag')=='dhcp-dns'),None)
         if current['settings']['dhcp_dns_enabled'] and not dns_inbound:
             raise AtlasError('В конфигурации отсутствует DNS для dnsmasq')
@@ -3209,6 +3442,7 @@ def supervise_engine():
                 levels={'debug':10,'info':20,'warn':30,'error':40,'fatal':50,'panic':50}
                 severity_pattern=re.compile(rb'(?<![A-Z])(DEBUG|INFO|WARN|ERROR|FATAL|PANIC)(?=\x1b|\[|\s)')
                 minimum=levels[log_level]
+                limiter=EngineLogLimiter()
                 forward=True
                 while True:
                     line=child.stderr.readline(8192)
@@ -3217,7 +3451,9 @@ def supervise_engine():
                     if severity:forward=levels[severity.group(1).decode('ascii').lower()]>=minimum
                     elif line.startswith((b'panic:',b'fatal error:')):forward=True
                     try:
-                        if forward:sys.stderr.buffer.write(line);sys.stderr.buffer.flush()
+                        if forward:
+                            output=limiter.filter(line,time.monotonic())
+                            if output:sys.stderr.buffer.write(output);sys.stderr.buffer.flush()
                     except (OSError,ValueError):pass
                     if adaptive_worker and (b'router: sniffed protocol: tls, domain:' in line or
                         (b'connection: open connection to ' in line and b'using outbound/direct[direct]:' in line)):
@@ -3227,9 +3463,9 @@ def supervise_engine():
             log_thread.start()
         def report(stage,**fields):
             startup_report(stage,requires_dns=current['settings']['dhcp_dns_enabled'],**fields)
-        if current['settings'].get('favorite_profile'):
-            favorite_thread=threading.Thread(target=watch_favorite_failure,args=(favorite_stop,),daemon=True)
-            favorite_thread.start()
+        # A favorite can be enabled live after startup.
+        favorite_thread=threading.Thread(target=watch_favorite_failure,args=(favorite_stop,),daemon=True)
+        favorite_thread.start()
         if custom_auto_policy(current['settings']):
             bootstrap_thread=threading.Thread(target=bootstrap_auto_selection,args=(favorite_stop,),daemon=True)
             bootstrap_thread.start()

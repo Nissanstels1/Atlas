@@ -13,7 +13,11 @@ if(defaults.status!==0)throw Error(defaults.stderr);
   await page.evaluate(({source,data})=>{
    const key='a'.repeat(32);
    window.state={...data,ok:true,running:false,engine:'fixture',subscriptions:[],nodes:[{key,name:'Сервер тест',server:'example.org',port:443,type:'vless',subscription:'Тест',eligible:true}],runtime:{available:false,measurements:{}},checks:{},job:{},privacy:{checks:[]},version:'fixture',engine_features:[]};
-   const rpc={declare:({method})=>(...args)=>{if(method==='status')return Promise.resolve(structuredClone(state));if(method==='save_settings')state.settings=args[0];return Promise.resolve({ok:true});}};
+   const rpc={declare:({method})=>(...args)=>{if(method==='status')return Promise.resolve(structuredClone(state));if(method==='action')window.applied=true;
+     if(method==='save_settings'){
+       if('quick_favorite' in args[0]){window.quick=true;state.settings.favorite_profile=args[0].quick_favorite;return Promise.resolve({ok:true,switched:true});}
+       state.settings=args[0];
+     }return Promise.resolve({ok:true});}};
    const E=(tag,attrs,children)=>{const e=document.createElement(tag);Object.entries(attrs||{}).forEach(([k,v])=>{if(typeof v==='function')e.addEventListener(k,v);else if(v!=null){if(k in e&&['value','checked','disabled','selected'].includes(k))e[k]=v;else e.setAttribute(k,String(v));}});const add=c=>{if(Array.isArray(c))c.forEach(add);else if(c!=null)e.append(c instanceof Node?c:document.createTextNode(String(c)));};add(children);return e;};
    const ui={showModal:(title,content)=>document.querySelector('#modal').replaceChildren(E('h2',{},title),...content),hideModal:()=>document.querySelector('#modal').replaceChildren(),addNotification(){}};
    window.app=new Function('view','rpc','poll','ui','L','E',source)({extend:x=>x},rpc,{add(){}},ui,{hasViewPermission:()=>true,resource:()=> 'data:text/css,'},E);
@@ -27,6 +31,13 @@ if(defaults.status!==0)throw Error(defaults.stderr);
    const bad=await page.locator('.at-profile-rows').evaluate(root=>Array.from(root.querySelectorAll('button')).filter(e=>{let a=e.getBoundingClientRect(),b=root.getBoundingClientRect();return a.width>0&&(a.left<b.left-2||a.right>b.right+2)}).length);
    if(bad)throw Error('Favorite control overflows at '+width);
   }
+  await page.evaluate(()=>{app.data.running=state.running=true;});
+  await page.getByRole('button',{name:'Убрать любимый'}).click();
+  await page.waitForFunction(()=>window.quick && !state.settings.favorite_profile && !app.switchingProfile);
+  await page.getByRole('button',{name:'☆ Любимый'}).click();
+  await page.waitForFunction(()=>state.settings.favorite_profile==='a'.repeat(32) && !app.switchingProfile);
+  if(await page.evaluate(()=>!!window.applied))throw Error('Live selection requested a full restart');
+  await page.evaluate(()=>{app.data.running=state.running=false;});
   await page.getByRole('button',{name:'Общие фильтры профилей'}).click();
   await page.locator('.at-auto-interval-unit').selectOption('60');await page.locator('.at-auto-interval').fill('90');
   await page.getByRole('button',{name:'Сохранить фильтры',exact:true}).click();

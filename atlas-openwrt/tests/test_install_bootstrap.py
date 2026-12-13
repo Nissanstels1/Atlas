@@ -39,8 +39,9 @@ class BootstrapTests(unittest.TestCase):
         self.assertIsNotNone(match)
         files = ast.literal_eval(match.group(1))
         for relative, expected in files.items():
-            # These files are updated by the subsequent UI-only installer step.
+            # These files are updated by the subsequent verified overlay step.
             if relative in ('root/usr/lib/atlas/atlas.py',
+                            'root/usr/lib/atlas/adaptive_routing.py',
                             'root/www/luci-static/resources/view/atlas/overview.js',
                             'root/usr/share/luci/menu.d/luci-app-atlas.json'):
                 continue
@@ -57,6 +58,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn(versioned, ui_manifest)
         self.assertEqual(set(ui_manifest), {
             'root/usr/lib/atlas/atlas.py',
+            'root/usr/lib/atlas/adaptive_routing.py',
             'root/www/luci-static/resources/view/atlas/overview.js',
             versioned,
             'root/usr/share/luci/menu.d/luci-app-atlas.json',
@@ -111,7 +113,7 @@ class BootstrapTests(unittest.TestCase):
             source = source.replace('63bc588105e12aff89e9dff8713cc112a7130a7bb02517b593e90cde58e63497', hashlib.sha256(installer.read_bytes()).hexdigest())
             source=re.sub(r"'[0-9a-f]{64}'(?= \] \|\| \{ echo 'Post-release repair)","'"+hashlib.sha256(repair.read_bytes()).hexdigest()+"'",source)
             if failure != 'ui_checksum':
-                source = source.replace('85ac21f196a45c094e02a1da02ad0cf81b2be4dec17a560cc7ee84d353c53d8d',
+                source = source.replace('32412e1f7f004f6cd2716279912fe932cd91506c679ae2f59acf1a6d26d74033',
                                         hashlib.sha256(ui_helper.read_bytes()).hexdigest())
             for original, target in [('/etc/openwrt_release', release), ('/usr/bin/python3', python), ('/usr/libexec/rpcd/atlas', backend),('/etc/init.d/rpcd',rpcd)]:
                 source = source.replace(original, shell_path(target))

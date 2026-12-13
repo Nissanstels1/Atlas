@@ -99,7 +99,7 @@ class FailureObserver:
 
 class StalledConnectionObserver:
     """Track bounded direct TLS candidates that have sent bytes but received none."""
-    def __init__(self, *, now=time.monotonic, wait=2, maximum=512):
+    def __init__(self, *, now=time.monotonic, wait=.75, maximum=512):
         self.now,self.wait,self.maximum=now,wait,maximum
         self.pending=OrderedDict()
 
@@ -115,7 +115,7 @@ class StalledConnectionObserver:
             sent=connection.get('upload');received=connection.get('download')
             if (not isinstance(host,str) or not isinstance(network,str) or network.lower()!='tcp' or str(port)!='443'
                 or len(chains)!=1 or not isinstance(chains[0],str) or chains[0].lower()!='direct'
-                or type(sent) is not int or not 0<sent<=65536 or type(received) is not int or received!=0):continue
+                or type(sent) is not int or not 0<sent<=65536 or type(received) is not int or not (received==0 or 5<=received<=1536)):continue
             host=host.lower().rstrip('.')
             if not failed_hostname('connection: open connection to '+host+':443 using outbound/direct[direct]: x'):continue
             address=meta.get('destinationIP')
@@ -126,10 +126,12 @@ class StalledConnectionObserver:
                 address=str(parsed)
             except (ValueError,TypeError):address=None
             seen.add(identity);old=self.pending.get(identity)
-            if old is None or old[0]!=host or old[1]!=address:
-                self.pending[identity]=(host,address,now,False)
-            elif not old[3] and now-old[2]>=self.wait:
-                self.pending[identity]=(host,address,old[2],True);events.append((host,address))
+            # A short TLS fragment can arrive before a handshake stalls.
+            # Reset on progress and never interrupt a partial response.
+            if old is None or old[:2]!=(host,address) or old[4:]!=(sent,received):
+                self.pending[identity]=(host,address,now,False,sent,received)
+            elif (not old[3] or now-old[2]>=15) and now-old[2]>=(max(self.wait,3) if received else self.wait):
+                self.pending[identity]=(host,address,now,True,sent,received);events.append((host,address))
             self.pending.move_to_end(identity)
             while len(self.pending)>self.maximum:self.pending.popitem(last=False)
         for identity in list(self.pending):
@@ -251,7 +253,7 @@ def may_probe(host, settings):
     # The automatic fallback must never infer that Russian public services
     # should move to a foreign proxy. Explicit user proxy rules still apply.
     if matches(host.lower().rstrip('.'), ('ru','xn--p1ai')):return False
-    protected=(list(settings.get('bypass_domains',[]))+list(settings.get('blocked_domains',[]))+
+    protected=(list(settings.get('domains',[]))+list(settings.get('bypass_domains',[]))+list(settings.get('blocked_domains',[]))+
                [x for x in (settings.get('custom_dns_sni'),settings.get('bootstrap_dns_sni'),
                             'cloudflare-dns.com','dns.adguard-dns.com') if isinstance(x,str) and x])
     if matches(host, protected):return False
@@ -427,7 +429,7 @@ def tunnel_tls_probe(host, address, proxy_port, username, password, timeout=4, *
         return False
 
 
-def direct_tls_probe(host, address, timeout=3, *, context=None):
+def direct_tls_probe(host, address, timeout=1.6, *, context=None):
     """Test a public IP directly without sending a page request."""
     try:
         ip=ipaddress.ip_address(address)
@@ -477,7 +479,8 @@ class AdaptivePolicy:
         self.failures, self.last_probe, self.active = {}, {}, {}
         self.probes = deque()
 
-    def observe(self, line, verify, *, minimum_failures=None):
+    def reserve(self, line, *, minimum_failures=None):
+        """Admit work on the policy thread, before starting any I/O."""
         host = failed_hostname(line)
         if not host or matches(host, self.direct_exclusions):
             return None
@@ -503,14 +506,25 @@ class AdaptivePolicy:
         if len(self.last_probe) > self.maximum * 4:
             for key in sorted(self.last_probe, key=self.last_probe.get)[:len(self.last_probe)-self.maximum*4]:
                 del self.last_probe[key]
+        return host
+
+    def observe(self, line, verify, *, minimum_failures=None):
+        host = self.reserve(line, minimum_failures=minimum_failures)
+        if not host:
+            return None
         try:
             success = verify(host) is True
         except Exception:
             success = False
         if not success:
             return None
+        return self.activate(host)
+
+    def activate(self, host):
+        if len(self.active) >= self.maximum:
+            return None
         # No broadening to parent domains, other sites, IPs or subnets.
-        self.active[host] = now + self.ttl
+        self.active[host] = self.now() + self.ttl
         self.failures.pop(host, None)
         return host
 
@@ -545,7 +559,7 @@ class AdaptivePolicy:
 class AdaptiveWorker:
     """Bounded event queue; the engine never waits for a connectivity probe."""
     def __init__(self, path, settings, verifier, *, policy=None, suppressed=lambda: set(),
-                 connection_snapshot=None, stall_verifier=None):
+                 connection_snapshot=None, stall_verifier=None, retry_connection=None):
         self.path=Path(path)
         self.settings=settings
         self.verifier=verifier
@@ -555,15 +569,23 @@ class AdaptiveWorker:
         self.stalls=StalledConnectionObserver()
         self.connection_snapshot=connection_snapshot
         self.stall_verifier=stall_verifier
+        self.retry_connection=retry_connection
+        self.published={}
+        self.retried=set()
+        self.activity=threading.Event()
         self.queue=queue.Queue(maxsize=128)
         self.stop=threading.Event()
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.monitor_thread=None
+        self.pending=set()
+        self.completed=queue.Queue(maxsize=2)
 
     def offer(self, line):
         try:event=self.observer.event(line)
         except (OSError,ValueError,TypeError):return False
-        if not event:return False
+        if not event:
+            if "sniffed protocol: tls" in line:self.activity.set()
+            return False
         try:self.queue.put_nowait((*event,False));return True
         except queue.Full:return False
 
@@ -576,17 +598,44 @@ class AdaptiveWorker:
             self.monitor_thread.start()
 
     def close(self):
-        self.stop.set()
+        self.stop.set();self.activity.set()
         if self.monitor_thread and self.monitor_thread.ident is not None:self.monitor_thread.join(timeout=3)
         if self.thread.ident is not None:self.thread.join(timeout=12)
 
+    def _retry_stalled(self):
+        # Only the monitor owns pending observations. The policy thread
+        # publishes a fresh map after the atomic rule write has succeeded.
+        if not self.retry_connection:return
+        now=time.monotonic()
+        self.retried.intersection_update(self.stalls.pending)
+        for identity,(host,address,at,reported,sent,received) in self.stalls.pending.items():
+            published=self.published.get(host)
+            if (not published or not reported or received or identity in self.retried
+                    or at>published or not 1<=now-published<=8
+                    or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}',identity)):continue
+            if not self._allowed(host,address):continue
+            self.retried.add(identity)
+            self.retry_connection(identity)
+            break
+
     def monitor(self):
-        while not self.stop.wait(2):
+        last=0
+        while not self.stop.is_set():
+            waiting=any(not x[3] for x in self.stalls.pending.values())
+            self.activity.wait(.8 if waiting else 2)
+            self.activity.clear()
+            if self.stop.wait(max(0,last+.8-time.monotonic())):break
+            last=time.monotonic()
             try:
-                if suspension_reason(self.settings()):continue
-                for host,address in self.stalls.observe(self.connection_snapshot()):
+                if suspension_reason(self.settings()):
+                    self.stalls.pending.clear()
+                    continue
+                snapshot=self.connection_snapshot()
+                if not isinstance(snapshot,dict) or not isinstance(snapshot.get('connections'),list):continue
+                for host,address in self.stalls.observe(snapshot):
                     try:self.queue.put_nowait((host,address,True))
                     except queue.Full:break
+                self._retry_stalled()
             except (OSError,ValueError,TypeError,RuntimeError,http.client.HTTPException):
                 pass
 
@@ -599,28 +648,58 @@ class AdaptiveWorker:
             except OSError:pass
             self.path.with_name('adaptive-status.json').unlink(missing_ok=True)
 
+    def _allowed(self, host, address):
+        current=self.settings()
+        excluded=current.get('bypass_cidrs',[])
+        fake=address and ipaddress.ip_address(address) in ipaddress.ip_network('198.18.0.0/15')
+        if fake and not current.get('fakeip'):return False
+        if excluded and (not address or fake or not public_not_excluded([address],excluded)):
+            return False
+        return host not in self.suppressed() and may_probe(host,current)
+
+    def _probe(self, host, address, stalled):
+        # Only the main worker modifies policy, rate limits and the rules file.
+        success=False
+        try:
+            check=self.stall_verifier if stalled else self.verifier
+            if not self.stop.is_set() and self._allowed(host,address):
+                success=check(host) is True
+        except Exception:
+            pass
+        finally:
+            self.completed.put_nowait((host,address,success))
+
+    def _schedule(self, host, address, stalled):
+        if not host or host in self.pending or host in self.policy.active:return
+        if not self._allowed(host,address):return
+        synthetic='connection: open connection to '+host+':443 using outbound/direct[direct]: observed'
+        if self.policy.reserve(synthetic,minimum_failures=1)!=host:return
+        self.pending.add(host)
+        try:
+            threading.Thread(target=self._probe,args=(host,address,stalled),daemon=True).start()
+        except RuntimeError:
+            self.pending.discard(host)
+
     def _run(self):
         last_rules=self.policy.rules()
         next_refresh=0
         next_heartbeat=0
         while not self.stop.is_set():
             try:
-                host,address,stalled=self.queue.get(timeout=.25)
-                current=self.settings()
-                # An IP-specific direct exclusion can only be honored if the
-                # actual direct destination is known and is not a FakeIP.
-                excluded=current.get('bypass_cidrs',[])
-                fake=address and ipaddress.ip_address(address) in ipaddress.ip_network('198.18.0.0/15')
-                if fake and not current.get('fakeip'):continue
-                if excluded and (not address or fake or not public_not_excluded([address],excluded)):
-                    continue
-                if host and host not in self.suppressed() and may_probe(host,self.settings()):
-                    def verify(name):
-                        probe=self.stall_verifier if stalled else self.verifier
-                        return (not self.stop.is_set() and name not in self.suppressed() and may_probe(name,self.settings()) and probe(name)
-                                and not self.stop.is_set() and name not in self.suppressed() and may_probe(name,self.settings()))
-                    synthetic='connection: open connection to '+host+':443 using outbound/direct[direct]: observed'
-                    self.policy.observe(synthetic,verify,minimum_failures=1)
+                # Never queue work in an unbounded executor or let a slow
+                # resolver prevent expiration, removal, or another site's probe.
+                if len(self.pending)==self.completed.maxsize:
+                    completed=self.completed.get(timeout=.1)
+                else:
+                    try:completed=self.completed.get_nowait()
+                    except queue.Empty:
+                        completed=None
+                        self._schedule(*self.queue.get(timeout=.1 if self.pending else .25))
+                if completed:
+                    host,address,success=completed
+                    self.pending.discard(host)
+                    if success and not self.stop.is_set() and self._allowed(host,address):
+                        self.policy.activate(host)
             except queue.Empty:pass
             except (OSError,ValueError,TypeError):pass
             if time.monotonic()>=next_refresh:
@@ -649,5 +728,9 @@ class AdaptiveWorker:
             # iteration retry, instead of interrupting the engine's traffic.
             current=self.policy.rules()
             if current!=last_rules:
-                try:self.policy.write_rules(self.path);last_rules=current
+                try:
+                    self.policy.write_rules(self.path)
+                    last_rules=current
+                    now=time.monotonic()
+                    self.published={host:self.published.get(host,now) for host in self.policy.active}
                 except OSError:pass

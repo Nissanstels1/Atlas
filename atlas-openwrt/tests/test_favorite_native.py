@@ -39,7 +39,7 @@ class FavoriteNative(unittest.TestCase):
    current=core.defaults();current['subscriptions']=[dict(id='a'*16,name='fixture',source='local',enabled=True,nodes=[core.uri_node('http://127.0.0.1:%d#%s'%(srv.server_address[1],name)) for srv,name in ((first,'favorite'),(second,'backup'))])]
    keys=[n['key'] for n in core.all_nodes(current)];current['settings'].update(favorite_profile=keys[0],auto_interval_seconds=1,auto_tolerance_ms=350)
    with mock.patch.object(engine_features,'capabilities',return_value=engine_features.capabilities(binary)):cfg=core.make_config(current,api_secret='a'*64)
-   cfg['inbounds']=[];cfg['route'].update(final='proxy',rules=[])
+   cfg['inbounds']=[];cfg['route'].update(final='proxy',rules=[],auto_detect_interface=False)
    group=next(x for x in cfg['outbounds'] if x['tag']=='auto');group.update(url='http://127.0.0.1:%d/check'%target.server_port,interval='1s',idle_timeout='1s')
    with socket.socket() as listener:listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
    cfg['experimental']['clash_api'].update(external_controller='127.0.0.1:%d'%port,secret='fixture')
@@ -67,7 +67,22 @@ class FavoriteNative(unittest.TestCase):
        self.fail('Engine did not reach the expected state')
       wait(lambda p:all(p.get(k,{}).get('history') for k in keys))
       with mock.patch.object(atlas,'RUN',root),mock.patch.object(atlas,'CONFIG',p),mock.patch.object(atlas,'service_running',return_value=True),mock.patch.object(atlas,'clash_request',side_effect=request):
-       self.assertEqual(atlas.automatic_select(current)['selected'],keys[0]);enabled[0]=False
+       self.assertEqual(atlas.automatic_select(current)['selected'],keys[0])
+       # Same Atlas Engine process, with loopback-only test routes and URLs.
+       def isolated_config(state):
+        candidate=core.make_config(state)
+        candidate['route']=cfg['route']
+        next(x for x in candidate['outbounds'] if x['tag']=='auto').update(url=group['url'],interval='1s',idle_timeout='1s')
+        return candidate
+       with mock.patch.object(atlas,'STATE',root/'state.json'),mock.patch.object(atlas,'make_config',side_effect=isolated_config):
+        atlas.atomic(atlas.STATE,current)
+        for key in (keys[1],keys[0]):
+         start=time.monotonic()
+         self.assertTrue(atlas.dispatch('save_settings',{'settings':{'quick_favorite':key}})['switched'])
+         self.assertEqual(request()['proxies']['proxy']['now'],key)
+         self.assertIsNone(process.poll())
+         print('Live selector verified (ms)',round(1000*(time.monotonic()-start)))
+       enabled[0]=False
        wait(lambda p:not p.get(keys[0],{}).get('history') and bool(p.get(keys[1],{}).get('history')))
        self.assertEqual(atlas.automatic_select(current)['selected'],keys[1]);enabled[0]=True
        wait(lambda p:bool(p.get(keys[0],{}).get('history')))

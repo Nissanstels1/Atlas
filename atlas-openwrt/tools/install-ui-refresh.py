@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the verified Atlas interface without changing network settings."""
+"""Install the verified Atlas interface and routing update without changing network settings."""
 import hashlib
 import os
 from pathlib import Path
@@ -11,13 +11,15 @@ import urllib.request
 
 FILES = (
     ('root/usr/lib/atlas/atlas.py',
-     '56819f210dfa58991c427783ddda1a41b0f2a60d4af26ba7708299283118d50a'),
+     '13b692df92c95b41860da09ab1c8139349a1ba844c4a55c72aa66235e905a16a'),
+    ('root/usr/lib/atlas/adaptive_routing.py',
+     'fcef067a5d0435ec63c19dae61878664e5ebff3cde50c8cce6448e0101f513a7'),
     ('root/www/luci-static/resources/view/atlas/overview.js',
-     '78e88372c656bb4dc2c21a45b5d79b7897b4f7bbb44e8c3bd4686a7f72a4cb5f'),
-    ('root/www/luci-static/resources/view/atlas/overview_78e88372.js',
-     '78e88372c656bb4dc2c21a45b5d79b7897b4f7bbb44e8c3bd4686a7f72a4cb5f'),
+     '2ec8d4c3cd564cf49bdb1cd2f7b86d1b54ab5cc6e7196d44c775ee0b4e098495'),
+    ('root/www/luci-static/resources/view/atlas/overview_2ec8d4c3.js',
+     '2ec8d4c3cd564cf49bdb1cd2f7b86d1b54ab5cc6e7196d44c775ee0b4e098495'),
     ('root/usr/share/luci/menu.d/luci-app-atlas.json',
-     '0314b80f3dc1df1f9d371766f2f9964f2f4dfa353b4e4e280c4f1be5bde532d6'),
+     '5022bdb14f6c6b56f3691534553f71fc04c74ed8a0c84be0b02b0d39624f2ee2'),
 )
 
 
@@ -49,7 +51,7 @@ def install(ref, root=Path('/'), fetch=download):
     for relative, expected in FILES:
         content = fetch(base + relative)
         if len(content) > 1048576 or hashlib.sha256(content).hexdigest() != expected:
-            raise ValueError('Interface checksum mismatch; no files changed')
+            raise ValueError('Atlas update checksum mismatch; no files changed')
         target = Path(root) / relative[len('root/'):]
         staged.append((target, content))
     originals = {}
@@ -73,7 +75,7 @@ def install(ref, root=Path('/'), fetch=download):
             else:
                 atomic_write(target, old[0], old[1])
         raise
-    print('Verified Atlas interface installed.')
+    print('Verified Atlas update installed. Apply once in Atlas for the new background worker.')
 
 
 if __name__ == '__main__':
