@@ -40,16 +40,18 @@ class FavoriteNative(unittest.TestCase):
    keys=[n['key'] for n in core.all_nodes(current)];current['settings'].update(favorite_profile=keys[0],auto_interval_seconds=1,auto_tolerance_ms=350)
    with mock.patch.object(engine_features,'capabilities',return_value=engine_features.capabilities(binary)):cfg=core.make_config(current,api_secret='a'*64)
    cfg['inbounds']=[];cfg['route'].update(final='proxy',rules=[],auto_detect_interface=False)
-   group=next(x for x in cfg['outbounds'] if x['tag']=='auto');group.update(url='http://127.0.0.1:%d/check'%target.server_port,interval='1s',idle_timeout='1s')
+   group=next(x for x in cfg['outbounds'] if x['tag']=='auto');group.update(url='http://127.0.0.1:%d/check'%target.server_port,interval='1s',idle_timeout='60s')
    with socket.socket() as listener:listener.bind(('127.0.0.1',0));port=listener.getsockname()[1]
    cfg['experimental']['clash_api'].update(external_controller='127.0.0.1:%d'%port,secret='fixture')
    def request(method='GET',path='/proxies',body=None,timeout=2):
-    if '/delay?' in path:
-     if not enabled[0]:raise atlas.AtlasError('Локальный API вернул HTTP 503')
-     return {'delay':50}
+    if '/delay?' in path and enabled[0]:return {'delay':50}
+    if '/delay?' in path:path=path.split('?')[0]+'?url='+urllib.parse.quote(group['url'],safe='')+'&timeout=1800'
     data=json.dumps(body).encode() if body is not None else None
     req=urllib.request.Request('http://127.0.0.1:%d%s'%(port,path),method=method,data=data,headers={'Authorization':'Bearer fixture','Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=timeout) as response:
+    try:response=urllib.request.urlopen(req,timeout=timeout)
+    except urllib.error.HTTPError as error:
+     raise atlas.AtlasError('HTTP %s'%error.code) from error
+    with response:
      raw=response.read();return json.loads(raw) if raw else {}
    with tempfile.TemporaryDirectory() as directory:
     root=Path(directory);p=root/'config.json';cfg['experimental']['cache_file']['path']=str(root/'cache.db');p.write_text(json.dumps(cfg))
@@ -72,7 +74,7 @@ class FavoriteNative(unittest.TestCase):
        def isolated_config(state):
         candidate=core.make_config(state)
         candidate['route']=cfg['route']
-        next(x for x in candidate['outbounds'] if x['tag']=='auto').update(url=group['url'],interval='1s',idle_timeout='1s')
+        next(x for x in candidate['outbounds'] if x['tag']=='auto').update(url=group['url'],interval='1s',idle_timeout='60s')
         return candidate
        with mock.patch.object(atlas,'STATE',root/'state.json'),mock.patch.object(atlas,'make_config',side_effect=isolated_config):
         atlas.atomic(atlas.STATE,current)
@@ -84,9 +86,28 @@ class FavoriteNative(unittest.TestCase):
          print('Live selector verified (ms)',round(1000*(time.monotonic()-start)))
        enabled[0]=False
        wait(lambda p:not p.get(keys[0],{}).get('history') and bool(p.get(keys[1],{}).get('history')))
-       self.assertEqual(atlas.automatic_select(current)['selected'],keys[1]);enabled[0]=True
+       original_url=current['settings']['urltest_url']
+       live=request()['proxies']
+       groups=atlas.automatic_groups(current,core.all_nodes(current),live)
+       plans={'proxy':(keys[0],atlas.reserve_choices(groups['proxy'][0],current['settings'],live,keys[0]))}
+       self.assertEqual(plans['proxy'][1],[keys[1]])
+       start=time.monotonic()
+       with mock.patch.object(atlas,'state',return_value=current):
+        self.assertTrue(atlas.try_reserve(current,groups,plans,keys[0],current['settings']['urltest_url'],threading.Event(),live))
+       self.assertEqual(request()['proxies']['proxy']['now'],keys[1])
+       print('Reserve switch ms',round(1000*(time.monotonic()-start)))
+       self.assertIsNone(process.poll())
+       current['settings']['urltest_url']=original_url
+       enabled[0]=True
        wait(lambda p:bool(p.get(keys[0],{}).get('history')))
-       self.assertEqual(atlas.automatic_select(current)['selected'],keys[0])
+       self.assertEqual(atlas.automatic_select(current)['selected'],keys[1])
+       # Advance only the recovery deadline. Each poll still needs a new check.
+       for i in range(3):
+        record=atlas.recovery_record('proxy',current['settings'])
+        record['due']=time.monotonic()-.01
+        atlas.save_recovery('proxy',record)
+        self.assertEqual(atlas.automatic_select(current)['selected'],keys[0] if i==2 else keys[1])
+       self.assertIsNone(process.poll())
      finally:process.terminate();process.wait(timeout=10)
   finally:
    for srv in servers:srv.shutdown();srv.server_close()

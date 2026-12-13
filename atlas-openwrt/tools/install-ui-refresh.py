@@ -11,7 +11,7 @@ import urllib.request
 
 FILES = (
     ('root/usr/lib/atlas/atlas.py',
-     '13b692df92c95b41860da09ab1c8139349a1ba844c4a55c72aa66235e905a16a'),
+     'b998e1dfcaac020abb59f228dce57a8f0db128fbe0377e7bbe8d1fb489b136b6'),
     ('root/usr/lib/atlas/adaptive_routing.py',
      'fcef067a5d0435ec63c19dae61878664e5ebff3cde50c8cce6448e0101f513a7'),
     ('root/www/luci-static/resources/view/atlas/overview.js',

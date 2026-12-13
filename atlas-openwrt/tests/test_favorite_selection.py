@@ -71,6 +71,66 @@ class FavoriteSelection(unittest.TestCase):
     self.assertEqual(bool(switches),outcome=='failed')
     if outcome=='failed':self.assertEqual(result['selected'],keys[1])
     else:self.assertEqual(result['selected'],keys[0])
+ def test_recovery_streak_and_backoff(self):
+  current,nodes,keys,live=self.setup_nodes()
+  settings=current['settings']
+  with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas.time,'monotonic') as clock,mock.patch.object(atlas,'reserve_check',side_effect=[50,False,60,55,80]) as check:
+   clock.return_value=100
+   atlas.favorite_failed('proxy',settings,keys[0])
+   def allowed(now):
+    clock.return_value=now
+    return nodes[0] in atlas.recovering_members('proxy',nodes,settings,live,keys[1],{})
+   for now in (100,159,160,160,161,219):self.assertFalse(allowed(now))
+   self.assertEqual(check.call_count,1)
+   for now in (220,519,520,580,639):self.assertFalse(allowed(now))
+   self.assertTrue(allowed(640))
+   self.assertEqual(check.call_count,5)
+   atlas.favorite_failed('proxy',settings,keys[0])
+   self.assertFalse(allowed(939))
+   self.assertEqual(check.call_count,5)
+   self.assertEqual(atlas.recovering_members('other',nodes,settings,live,keys[1],{}),nodes)
+ def test_shared_recovery_probe_and_no_early_return(self):
+  current,nodes,keys,live=self.setup_nodes()
+  settings=current['settings']
+  with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas.time,'monotonic') as clock,mock.patch.object(atlas,'reserve_check',return_value=90) as check:
+   clock.return_value=100
+   for tag in ('proxy','section'):atlas.favorite_failed(tag,settings,keys[0])
+   clock.return_value=165
+   shared={}
+   for tag in ('proxy','section'):
+    self.assertNotIn(nodes[0],atlas.recovering_members(tag,nodes,settings,live,keys[1],shared))
+   self.assertEqual(check.call_count,1)
+ def test_reserve_is_bounded_and_respects_proofs(self):
+  current,nodes,keys,live=self.setup_nodes()
+  settings=current['settings']
+  self.assertEqual(atlas.reserve_choices(nodes,settings,live,keys[0]),[keys[1]])
+  for extra in (dict(max_ping_ms=60),dict(site_checks=['example.org']),dict(urltest_download_check='custom')):
+   self.assertEqual(atlas.reserve_choices(nodes,dict(settings,**extra),live,keys[0]),[])
+  self.assertEqual(atlas.reserve_choices(nodes[:1],settings,live,keys[0]),[])
+  live[keys[1]]['history']=[]
+  self.assertEqual(atlas.reserve_choices(nodes,settings,live,keys[0]),[])
+ def test_reserve_only_on_definite_failure(self):
+  current,nodes,keys,live=self.setup_nodes()
+  settings=current['settings'];active,second=keys[:2]
+  third='f'*32;nodes=nodes+[dict(nodes[1],key=third)]
+  live[third]={};live['proxy']={'now':active,'all':[active,second,third]}
+  groups={'proxy':(nodes,'auto',settings)}
+  plans={'proxy':(active,[second,third])}
+  def request(method='GET',path='',body=None,**kwargs):
+   if method=='PUT':live['proxy']['now']=body['name']
+   return {'proxies':live}
+  import threading
+  for results,expected in (([None],active),([50],active),([False,False,80],third)):
+   live['proxy']['now']=active
+   with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'reserve_check',side_effect=results),mock.patch.object(atlas,'clash_request',side_effect=request):
+    self.assertTrue(atlas.try_reserve(current,groups,plans,active,settings['urltest_url'],threading.Event()))
+    self.assertEqual(live['proxy']['now'],expected)
+ def test_only_profile_errors_wake_watcher(self):
+  signal=atlas.ReserveSignal()
+  signal.offer(b'connection: open connection to a.com:443 using outbound/direct[direct]: timeout')
+  self.assertFalse(signal.take())
+  signal.offer(b'connection: open connection to a.com:443 using outbound/vless['+b'a'*32+b']: timeout')
+  self.assertEqual(signal.take(),{'a'*32})
  def test_stable_tolerance_uses_latest_latency(self):
   s=core.validate_settings({'auto_strategy':'stable','auto_tolerance_ms':350})
   candidates=[(0,0,100,100,'new'),(0,0,900,200,'current')]

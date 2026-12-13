@@ -113,7 +113,7 @@ class BootstrapTests(unittest.TestCase):
             source = source.replace('63bc588105e12aff89e9dff8713cc112a7130a7bb02517b593e90cde58e63497', hashlib.sha256(installer.read_bytes()).hexdigest())
             source=re.sub(r"'[0-9a-f]{64}'(?= \] \|\| \{ echo 'Post-release repair)","'"+hashlib.sha256(repair.read_bytes()).hexdigest()+"'",source)
             if failure != 'ui_checksum':
-                source = source.replace('32412e1f7f004f6cd2716279912fe932cd91506c679ae2f59acf1a6d26d74033',
+                source = source.replace('f982ae902808d608024d1dc1c7d941648c5efe5857a2b0a782c31726f9d835c4',
                                         hashlib.sha256(ui_helper.read_bytes()).hexdigest())
             for original, target in [('/etc/openwrt_release', release), ('/usr/bin/python3', python), ('/usr/libexec/rpcd/atlas', backend),('/etc/init.d/rpcd',rpcd)]:
                 source = source.replace(original, shell_path(target))

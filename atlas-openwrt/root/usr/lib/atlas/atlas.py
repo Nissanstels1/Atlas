@@ -723,33 +723,196 @@ def automatic_select_from_worker(stop):
         if process.stdout:process.stdout.close()
 
 
-def watch_favorite_failure(stop):
-    """React to an engine-reported failure without re-running the whole pool."""
-    next_attempt=0; cached=None; stamp=None
-    while not stop.wait(5):
+class ReserveSignal:
+    """One bounded notification per failed outbound. No site names retained."""
+    def __init__(self):
+        self.events=set()
+        self.lock=threading.Lock()
+        self.wake=threading.Event()
+
+    def offer(self,line):
+        if b'connection: open connection to ' not in line:return
+        m=re.search(rb'using outbound/[a-zA-Z0-9_-]+\[([a-z0-9_]{32,120})\]:',line)
+        if not m:return
+        key=base_tag(m[1].decode())
+        if not re.fullmatch(r'(?:section_[a-f0-9]{16}_)?[a-f0-9]{32}',key):return
+        with self.lock:
+            if len(self.events)<32:self.events.add(key)
+            self.wake.set()
+
+    def take(self):
+        with self.lock:
+            result=self.events
+            self.events=set()
+            self.wake.clear()
+            return result
+
+
+def reserve_choices(members,policy,live,active):
+    """Keep only two eligible alternatives, never pass through advanced checks."""
+    if policy.get('site_checks') or policy.get('urltest_download_check')=='custom':return []
+    candidates=[n for n in members if n['key']!=active]
+    result=[]
+    for _ in range(2):
+        key=auto_choice(candidates,policy,live)
+        if not key:break
+        result.append(key)
+        candidates=[n for n in candidates if n['key']!=key]
+    return result
+
+
+def reserve_check(key,url):
+    try:
+        query=urlencode({'url':url,'timeout':1800})
+        reply=clash_request('GET','/proxies/'+quote(key,safe='')+'/delay?'+query,timeout=2.3)
+        delay=reply.get('delay') if isinstance(reply,dict) else None
+        return delay if type(delay) is int and 0<delay<=60000 else None
+    except AtlasError as exc:
+        return False if re.search(r'HTTP (?:503|504)\b',str(exc)) else None
+    except (OSError,ValueError,TypeError,http.client.HTTPException):
+        return None
+
+
+def recovery_record(tag,policy):
+    record=read_json(RUN/'favorite-recovery.json',{}).get(tag,{})
+    if record.get('key')!=policy.get('favorite_profile') or record.get('url')!=policy['urltest_url']:return {}
+    return record
+
+
+def save_recovery(tag,record):
+    # All writers hold the normal selection lock. Keep only the latest
+    # incident per group, in tmpfs, including a short repeat-failure window.
+    path=RUN/'favorite-recovery.json'
+    now=time.monotonic()
+    data={t:r for t,r in read_json(path,{}).items() if r.get('until',0)>now or r.get('due',0)>now-3600}
+    data[tag]=record
+    atomic(path,dict(list(data.items())[-256:]))
+
+
+def favorite_failed(tag,policy,active):
+    if not active or active!=policy.get('favorite_profile'):return
+    old=recovery_record(tag,policy)
+    now=time.monotonic()
+    pause=300 if old.get('until',0)>now else 60
+    save_recovery(tag,dict(key=active,url=policy['urltest_url'],due=now+pause,until=now+900,count=0))
+
+
+def recovering_members(tag,members,policy,live,active,checks):
+    favorite=policy.get('favorite_profile')
+    if not favorite or favorite==active or not any(n['key']==favorite for n in members):return members
+    record=recovery_record(tag,policy)
+    if not record.get('due'):return members
+    now=time.monotonic()
+    others=[n for n in members if n['key']!=favorite]
+    if now>=record['due']:
+        # Count independent network tests, never a repeated history sample.
+        token=(favorite,policy['urltest_url'])
+        if token not in checks:
+            if len(checks)>=4:return others
+            checks[token]=reserve_check(*token)
+        delay=checks[token]
+        ok=bool(delay and delay>=policy['min_ping_ms'] and
+                (not policy['max_ping_ms'] or delay<=policy['max_ping_ms']))
+        record['count']=record['count']+1 if ok else 0
+        record['due']=now+(60 if ok else 300)
+        if ok:
+            sample={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'delay':delay}
+            live[favorite]=dict(live.get(favorite,{}),history=[sample])
+            if record['count']>=3:
+                record.update(due=0,until=now+900)
+        save_recovery(tag,record)
+        if not record['due']:return members
+    return others
+
+
+def try_reserve(current,groups,plans,active,url,stop,observed=None):
+    # Confirm the failure first. Missing history and controller errors are
+    # inconclusive, and must never alone trigger a switch.
+    if reserve_check(active,url) is not False:return True
+    checked={}
+    observed=observed or {}
+    missing=active in observed and not observed[active].get('history')
+    for tag,(members,native,policy) in groups.items():
+        previous,choices=plans.get(tag,(None,[]))
+        if previous!=active or policy['urltest_url']!=url:continue
+        for key in choices:
+            if stop.is_set():return False
+            if key not in checked:
+                if len(checked)>=4:return False
+                # A recent successful native test is stronger than repeating
+                # a manual delay test (some engines reject local test URLs).
+                history=observed.get(key,{}).get('history') or []
+                sample=history[-1] if history else {}
+                recent=False
+                if missing and fresh_auto_sample(sample,policy):
+                    stamp=datetime.datetime.fromisoformat(sample['time'].replace('Z','+00:00')).timestamp()
+                    recent=0<=time.time()-stamp<=60
+                checked[key]=sample['delay'] if recent else reserve_check(key,url)
+            delay=checked[key]
+            if not delay:continue
+            if (policy['max_ping_ms'] and delay>policy['max_ping_ms']) or (policy['min_ping_ms'] and delay<policy['min_ping_ms']):continue
+            with locked():
+                if stop.is_set() or state()!=current:return False
+                live=clash_request().get('proxies',{})
+                selector=live.get(tag,{})
+                if selector.get('now')!=active:break
+                if missing and live.get(active,{}).get('history'):break
+                if missing and not live.get(key,{}).get('history'):continue
+                if key not in selector.get('all',[]) or key not in live:continue
+                if not any(n['key']==key for n in members):continue
+                favorite_failed(tag,policy,active)
+                clash_request('PUT','/proxies/'+tag,{'name':key})
+                if clash_request().get('proxies',{}).get(tag,{}).get('now')!=key:return False
+            break
+        else:return False
+    return True
+
+
+def watch_favorite_failure(stop,signal=None):
+    """Pre-rank local measurements. Only probe on evidence of a failure."""
+    cached=None;stamp=None;plans={};refresh=0;retry={};next_attempt=0
+    while True:
         try:
-            if time.monotonic()<next_attempt:continue
+            if signal is not None:
+                if signal.wake.wait(2) and stop.wait(.25):break
+                if stop.is_set():break
+            elif stop.wait(5):break
             info=STATE.stat() if STATE.exists() else None
             latest=(info.st_ino,info.st_mtime_ns) if info else None
             if cached is None or latest!=stamp:
-                snapshot=state()
-                settings=snapshot['settings']
-                cached={}
-                if settings.get('favorite_profile'):
-                    cached={'settings':{k:settings[k] for k in ('selected','favorite_profile','section_choices','urltest_url')},
-                            'subscriptions':[{'id':sub['id'],'enabled':sub.get('enabled',True)} for sub in snapshot['subscriptions']]}
-                    cached['settings']['sections']=[{k:section[k] for k in
-                        ('id','enabled','urltest_url','udp_over_tcp','udp_over_tcp_version')}
-                        for section in settings['sections'] if not section.get('outbound_config')]
-                del snapshot,settings
-                stamp=latest
-            if not cached:continue
-            current=cached
+                cached=state();stamp=latest;plans={};refresh=0;retry={}
+            settings=cached['settings']
+            if not custom_auto_policy(settings):
+                if signal:signal.take()
+                continue
+            now=time.monotonic()
+            if now<next_attempt:continue
+            events=signal.take() if signal else set()
+            next_attempt=now+.8
             proxies=clash_request(timeout=2).get('proxies',{})
-            if not favorite_failure_observed(current,proxies):continue
-            next_attempt=time.monotonic()+20
-            automatic_select_from_worker(stop)
+            if not plans or now>=refresh or any(proxies.get(tag,{}).get('now')!=v[0] for tag,v in plans.items()):
+                groups=automatic_groups(cached,filter_nodes(all_nodes(cached),settings),proxies)
+                plans={}
+                for tag,(members,native,policy) in groups.items():
+                    active=proxies.get(tag,{}).get('now')
+                    if not active or not any(n['key']==active for n in members):continue
+                    if policy.get('favorite_profile') and recovery_record(tag,policy).get('due'):
+                        members=[n for n in members if n['key']!=policy['favorite_profile']]
+                    plans[tag]=(active,reserve_choices(members,policy,proxies,active))
+                refresh=now+20
+            retry={k:v for k,v in retry.items() if v>now}
+            for tag,(active,choices) in plans.items():
+                policy=groups[tag][2]
+                key=(active,policy['urltest_url'])
+                if key in retry or active not in proxies:continue
+                if active not in events and proxies[active].get('history'):continue
+                retry[key]=now+10
+                if not choices or not proxies.get(tag,{}).get("all") or not try_reserve(cached,groups,plans,*key,stop,proxies):
+                    automatic_select_from_worker(stop)
+                refresh=0
+                break
         except (AtlasError,OSError,ValueError,TypeError,KeyError,http.client.HTTPException,subprocess.SubprocessError):
+            next_attempt=time.monotonic()+2
             continue
 
 
@@ -1025,15 +1188,18 @@ def automatic_select(current):
                     active_checks[check_key]=True
             except AtlasError as exc:
                 active_checks[check_key]=False if re.search(r'HTTP (?:503|504)\b',str(exc)) else None
+                if active_checks[check_key] is False:proxies[previous]=dict(proxies.get(previous,{}),history=[])
             except (OSError,ValueError,TypeError,http.client.HTTPException):
                 active_checks[check_key]=None
         results = []
+        recovery_checks={}
         for tag, (members, native, policy) in ordered:
             previous = proxies.get(tag, {}).get('now')
             check_key=(previous,policy.get('urltest_url') or settings['urltest_url'])
             if check_key in active_checks and active_checks[check_key] is None:
                 results.append({'group':tag,'selected':previous,'blocked':False,'changed':False,'ok':True,'reason':'active-check-unavailable'})
                 continue
+            members=recovering_members(tag,members,policy,proxies,previous,recovery_checks)
             rank=lambda members,policy,live: auto_choice(members,policy,live,None,previous)
             download=None
             if sites is not None and policy.get('site_checks'):
@@ -1043,6 +1209,8 @@ def automatic_select(current):
             else:key = (rank(members, policy, proxies) or 'policy-block') if custom else native
             try:
                 if previous != key:
+                    if active_checks.get(check_key) is False:
+                        favorite_failed(tag,policy,previous)
                     clash_request('PUT', '/proxies/' + tag, {'name': key})
             except (AtlasError, OSError, ValueError, TypeError, http.client.HTTPException):
                 results.append({'group':tag,'selected':previous,'requested':key,'blocked':previous=='policy-block','changed':False,'ok':False,'reason':'switch-failed'})
@@ -3350,6 +3518,7 @@ def supervise_engine():
     adaptive_worker=None
     log_thread=None
     favorite_stop=threading.Event()
+    reserve_signal=ReserveSignal()
     favorite_thread=None
     bootstrap_thread=None
     child=None
@@ -3435,8 +3604,8 @@ def supervise_engine():
             if os.getppid()!=parent_pid:
                 os._exit(126)
         child=subprocess.Popen([BINARY,'run','-c',str(CONFIG)],stdin=subprocess.DEVNULL,preexec_fn=child_setup,
-                               stderr=subprocess.PIPE if listener else None)
-        if listener:
+                               stderr=subprocess.PIPE)
+        if child.stderr:
             if adaptive_worker:adaptive_worker.start()
             def forward_engine_logs():
                 levels={'debug':10,'info':20,'warn':30,'error':40,'fatal':50,'panic':50}
@@ -3455,6 +3624,7 @@ def supervise_engine():
                             output=limiter.filter(line,time.monotonic())
                             if output:sys.stderr.buffer.write(output);sys.stderr.buffer.flush()
                     except (OSError,ValueError):pass
+                    reserve_signal.offer(line)
                     if adaptive_worker and (b'router: sniffed protocol: tls, domain:' in line or
                         (b'connection: open connection to ' in line and b'using outbound/direct[direct]:' in line)):
                         try:adaptive_worker.offer(line.decode('utf-8',errors='replace'))
@@ -3464,7 +3634,7 @@ def supervise_engine():
         def report(stage,**fields):
             startup_report(stage,requires_dns=current['settings']['dhcp_dns_enabled'],**fields)
         # A favorite can be enabled live after startup.
-        favorite_thread=threading.Thread(target=watch_favorite_failure,args=(favorite_stop,),daemon=True)
+        favorite_thread=threading.Thread(target=watch_favorite_failure,args=(favorite_stop,reserve_signal),daemon=True)
         favorite_thread.start()
         if custom_auto_policy(current['settings']):
             bootstrap_thread=threading.Thread(target=bootstrap_auto_selection,args=(favorite_stop,),daemon=True)
