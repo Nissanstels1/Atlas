@@ -1075,7 +1075,7 @@ def defaults():
         'interface_monitoring': False, 'monitored_interfaces': [], 'interface_reload_delay_ms': 2000, 'default_interface': '', 'log_level': 'warn',
         'dns_filter': 'cloudflare', 'fakeip': False, 'direct_fakeip_doh': False, 'dns_fallback_direct_doh': False, 'fakeip_ttl_seconds': 60, 'resolve_real_ip': False, 'browser_diagnostics': False, 'yacd_enabled': False, 'yacd_wan': False, 'yacd_listen': '127.0.0.1', 'blocked_domains': [], 'max_active_nodes': 2048,
         'routing_excluded_ips': [], 'routed_source_ips': [], 'capture_interfaces': [], 'sections': [], 'disable_quic': False, 'exclude_ntp': False,
-        'adaptive_proxy_enabled': False, 'adaptive_proxy_section': '',
+        'adaptive_proxy_enabled': False, 'adaptive_proxy_section': '', 'adaptive_domain_limit': 1000,
         'kill_switch': False,
         'custom_dns_type': 'https', 'custom_dns_server': '', 'custom_dns_sni': '', 'custom_dns_path': '/dns-query',
         'mixed_proxy_enabled': False, 'mixed_proxy_listen': '', 'mixed_proxy_port': 2080,
@@ -1132,6 +1132,8 @@ def validate_settings(data):
         raise AtlasError('Путь можно задавать только для внешнего кеша')
     if result['mode'] not in ('rules', 'global'):
         raise AtlasError('Неизвестный режим')
+    if type(result['adaptive_domain_limit']) is not int or not 1<=result['adaptive_domain_limit']<=1000:
+        raise AtlasError('Укажите от 1 до 1000 доменов')
     if type(result['adaptive_proxy_enabled']) is not bool or not isinstance(result['adaptive_proxy_section'], str):
         raise AtlasError('Некорректные настройки автоматического прокси')
     if result['adaptive_proxy_enabled'] and result['mode'] != 'rules':
@@ -1863,6 +1865,22 @@ def fakeip_record_rules(rules):
     return result
 
 
+def dns_cache_capacity(meminfo='/proc/meminfo'):
+    # Use installed RAM, not transient free memory: identical state must
+    # produce identical routes during live profile switches.
+    try:
+        with open(meminfo,encoding='ascii') as source:
+            for line in source:
+                match=re.fullmatch(r'MemTotal:\s+(\d+)\s+kB\s*',line)
+                if match:
+                    kib=int(match.group(1))
+                    if kib>=768*1024:return 4096
+                    if kib>=384*1024:return 2048
+                    break
+    except (OSError,ValueError):pass
+    return 1024
+
+
 def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=None):
     settings = validate_settings(state['settings'])
     settings['sections'] = [x for x in settings['sections'] if x['enabled']]
@@ -2173,6 +2191,11 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
                 section_route_dns[(target, json.dumps(match, sort_keys=True))] = section_resolvers[section['id']]
             rules.append(register_section_rule(dict(match, action='route', outbound=target),section))
     rule_sets = []
+    # Apply global ad filters before user routes, including cached IP clients
+    # whose TLS or HTTP hostname is only known after sniffing.
+    ad_denies=[]
+    if settings['blocked_domains']:
+        ad_denies.append({'domain_suffix':settings['blocked_domains'],'action':'reject'})
     for rule_list in settings['remote_lists']:
         if not rule_list['enabled']:
             continue
@@ -2200,6 +2223,9 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
             rule_sets.append(definition)
             action = 'reject' if rule_list['policy'] in ('block','dnsblock') else 'route'
             rule = {'rule_set':[tag], 'action':action}
+            if rule_list['policy']=='dnsblock' and not assigned:
+                ad_denies.append(rule)
+                continue
             if assigned:rule=dict(section_match(assigned,{'rule_set':[tag]}),action=action)
             if rule_list['policy'] in ('proxy','direct','exclude','interface'):
                 rule['outbound'] = ('direct' if rule_list['policy'] == 'exclude' else
@@ -2213,7 +2239,9 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
             continue
         if rule_list['policy'] == 'dnsblock':
             if rule_list['domains']:
-                dns_rules.append({'domain_suffix': rule_list['domains'], 'action': 'reject'})
+                deny={'domain_suffix':rule_list['domains'],'action':'reject'}
+                if not assigned:ad_denies.append(deny)
+                else:dns_rules.append(deny)
             continue
         action = 'reject' if rule_list['policy'] == 'block' else 'route'
         outbound = ('direct' if rule_list['policy'] == 'exclude' else
@@ -2333,8 +2361,9 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
     for server in dns_servers:
         if server.get('detour') in empty_direct:
             server.pop('detour')
-    if settings['blocked_domains']:
-        dns_rules.append({'domain_suffix': settings['blocked_domains'], 'action': 'reject'})
+    if ad_denies:
+        rules[2:2]=ad_denies
+        dns_rules[:0]=[dict(rule,no_drop=True) for rule in ad_denies]
     if settings['fakeip']:
         dns_servers.append({'type': 'fakeip', 'tag': 'fakeip',
                             'inet4_range': '198.18.0.0/15', 'inet6_range': 'fc00::/18'})
@@ -2358,7 +2387,7 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
                 target.append(group_dns(dict(match, action='reject') if section['policy'] == 'block' else
                               domain_dns_rule(match, section['policy'] == 'proxy'),section))
         for item in ordered_lists:
-            if not item['enabled']:
+            if not item['enabled'] or (item['policy']=='dnsblock' and not item['section']):
                 continue
             match = {'rule_set': ['rules_' + item['id']]} if rule_set_format(item) else ({'domain_suffix': item['domains']} if item['domains'] else {})
             if not match:
@@ -2407,6 +2436,10 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
         # unrelated FakeIP destination to be resolved by the direct DNS.
         if settings['bypass_domains']:
             first_sniff = next((i for i, rule in enumerate(rules) if rule.get('action') == 'sniff'), 0)
+            # A pre-sniff direct exception must not override a known blocked name.
+            if ad_denies:
+                rules[first_sniff:first_sniff]=ad_denies
+                first_sniff+=len(ad_denies)
             rules.insert(first_sniff, {'type':'logical', 'mode':'and', 'rules':[
                 {'domain_suffix': settings['bypass_domains']}, {'port':53, 'invert':True}],
                 'action':'route', 'outbound':'direct'})
@@ -2467,6 +2500,9 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
                       'rule_set': rule_sets,
                       'rules': rules if not probe_node else [],
                       'final': 'proxy' if probe_node or settings['mode'] == 'global' else 'direct'}}
+    if tun and not probe_node:
+        capacity=dns_cache_capacity()
+        if capacity>1024:config['dns']['cache_capacity']=capacity
     if settings['direct_fakeip_doh'] and not probe_node:
         config['dns']['independent_cache'] = True
     if settings['default_interface']:

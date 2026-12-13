@@ -26,6 +26,27 @@ def state_with_node():
                            'nodes': [core.uri_node(REALITY)]}]
     return s
 
+class DNSCapacity(unittest.TestCase):
+    def test_capacity(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'meminfo'
+            self.assertEqual(core.dns_cache_capacity(path),1024)
+            for total,expected in [(0,1024),(234,1024),(480,2048),(950,4096),(3800,4096)]:
+                path.write_text('MemTotal:       %d kB\nMemAvailable: 100 kB\n'%(total*1024))
+                self.assertEqual(core.dns_cache_capacity(path),expected)
+
+    def test_only_capacity_changes(self):
+        state=state_with_node()
+        state['settings'].update(fakeip=True,direct_fakeip_doh=True,bypass_domains=['direct.example'])
+        with mock.patch.object(core,'dns_cache_capacity',return_value=1024):
+            old=core.make_config(state)
+        with mock.patch.object(core,'dns_cache_capacity',return_value=4096):
+            new=core.make_config(state)
+            self.assertNotIn('cache_capacity',core.make_config(state,tun=False)['dns'])
+        self.assertEqual(new['dns'].pop('cache_capacity'),4096)
+        self.assertEqual(old['dns'],new['dns'])
+        self.assertEqual(old['route'],new['route'])
+
 class Parsing(unittest.TestCase):
     def test_rule_lists_domains_hosts_cidrs_and_adguard(self):
         domains, cidrs = atlas.parse_rule_list('''# comments\nads.example\n||tracker.example^\n0.0.0.0 metrics.example analytics.example\n203.0.113.9/24\n''')
@@ -369,7 +390,7 @@ class Routing(unittest.TestCase):
             {'name':'Tracker DNS','url':'https://lists.example.org/dns.txt','policy':'dnsblock','format':'domains','enabled':True,'domains':['tracker.example'],'cidrs':[]},
             {'name':'Proxy domains','url':'https://lists.example.org/proxy.txt','policy':'proxy','format':'domains','enabled':True,'domains':['corp.example'],'cidrs':[]}]
         config=core.make_config(s)
-        self.assertIn({'domain_suffix':['tracker.example'],'action':'reject'},config['dns']['rules'])
+        self.assertIn({'domain_suffix':['tracker.example'],'action':'reject','no_drop':True},config['dns']['rules'])
         self.assertIn({'domain_suffix':['corp.example'],'action':'route','outbound':'proxy'},config['route']['rules'])
 
     def test_remote_list_routes_through_existing_vpn_interface(self):

@@ -25,7 +25,7 @@ var api = {
     monitor: rpc.declare({ object: 'atlas', method: 'monitor', expect: {} }),
     connectionRule: rpc.declare({object:'atlas',method:'connection_rule',params:['operation','section','id','target'],expect:{}}),
     adaptiveRule: rpc.declare({object:'atlas',method:'adaptive_rule',params:['operation','host'],expect:{}}),
-    adaptiveSettings: rpc.declare({object:'atlas',method:'adaptive_settings',params:['enabled','section'],expect:{}}),
+    adaptiveSettings: rpc.declare({object:'atlas',method:'adaptive_settings',params:['enabled','section','limit'],expect:{}}),
     adaptiveList: rpc.declare({object:'atlas',method:'adaptive_list',expect:{}}),
     configPreview: rpc.declare({object:'atlas',method:'config_preview',params:['validate'],expect:{}}),
     routeExplain: rpc.declare({object:'atlas',method:'route_explain',params:['query'],expect:{}}),
@@ -1197,19 +1197,29 @@ return view.extend({
         var enabled=node('input','',[],{type:'checkbox',checked:!!s.adaptive_proxy_enabled});
         var sections=(s.sections || []).filter(function(x){return x.enabled!==false && x.policy==='proxy' && !x.outbound_config_set;});
         var select=node('select','at-input',[atlasElement('option',{value:'',selected:!s.adaptive_proxy_section},'Общий прокси')].concat(sections.map(function(x){return atlasElement('option',{value:x.id,selected:s.adaptive_proxy_section===x.id},x.name);})));
-        var active=(status.domains || []).map(function(host){return node('div','at-privacy-row',[node('span','',label(host)),node('div','at-actions',[
+        var limit=node('input','at-input',[],{type:'number',min:1,max:1000,step:1,value:s.adaptive_domain_limit || 1000});
+        var list=node('div','at-privacy-list'),offset=0;
+        function more(){
+            (status.domains || []).slice(offset,offset+25).forEach(function(host){list.appendChild(row(host));});
+            offset+=25;
+            next.hidden=offset>=(status.domains || []).length;
+        }
+        var next=self.button('Показать ещё',more,'ghost');
+        function row(host){return node('div','at-privacy-row',[node('span','',label(host)),node('div','at-actions',[
             self.button('В секцию',function(){if(!select.value){message.textContent='Выберите секцию для постоянного правила.';return;}return result(api.connectionRule('save',select.value,'',{name:host,domains:[host],cidrs:[]})).then(function(){message.textContent='Добавлено в секцию. Примените изменения для постоянного правила.';}).catch(function(e){message.textContent=e.message;});},'ghost',self.busy()),
-            self.button('Убрать',function(){return result(api.adaptiveRule('remove',host)).then(function(){message.textContent='Убрано. Atlas не будет снова добавлять этот адрес 24 часа.';return new Promise(function(resolve){setTimeout(resolve,1200);});}).then(function(){return self.requestStatus(true);}).then(function(d){self.data=d;ui.hideModal();self.adaptiveDialog();}).catch(function(e){message.textContent=e.message;});},'ghost',self.busy())])]);});
+            self.button('Убрать',function(){return result(api.adaptiveRule('remove',host)).then(function(){message.textContent='Убрано. Atlas не будет снова добавлять этот адрес 24 часа.';return new Promise(function(resolve){setTimeout(resolve,1200);});}).then(function(){return self.requestStatus(true);}).then(function(d){self.data=d;ui.hideModal();self.adaptiveDialog();}).catch(function(e){message.textContent=e.message;});},'ghost',self.busy())])]);}
+        more();
         ui.showModal('Если сайт не открылся',[node('div','at-modal',[
             node('label','at-checkbox',[enabled,label('Пробовать через прокси после ошибки соединения')]),
             self.field('Какой прокси использовать',select),
-            node('p','at-footnote',label('При ошибке HTTPS Atlas сразу проверяет прокси. Если сайт завис, Atlas также повторяет прямую проверку. После успешной проверки прокси новые соединения с этим доменом идут через туннель один час. Иногда нужно обновить страницу.')),
-            node('p','at-footnote',label('Названия подозрительных сайтов обрабатываются в памяти. Для проверки они передаются выбранному DNS через прокси; дополнительная обработка может увеличить нагрузку. Для DNS, которому нужен HTTP/2, требуется curl с поддержкой HTTP/2.')),
+            self.field('Лимит доменов',limit,'От 1 до 1000. При заполнении Atlas заменяет самый старый домен. Фоновая проверка — до одного домена в минуту.'),
+            node('p','at-footnote',label('При ошибке HTTPS Atlas сразу проверяет прокси. Если сайт завис, Atlas также повторяет прямую проверку. Если прокси работает, Atlas запоминает домен на сутки. Через 6 часов проверяет прямое соединение. При повторном отказе и рабочем прокси срок увеличивается до недели. При восстановлении прямого доступа правило удаляется.')),
+            node('p','at-footnote',label('Домены хранятся в памяти до перезагрузки роутера. При прямой проверке провайдер может увидеть имя сайта. Для проверки они передаются выбранному DNS через прокси; дополнительная обработка может увеличить нагрузку. Для DNS, которому нужен HTTP/2, требуется curl с поддержкой HTTP/2.')),
             node('p','at-footnote',label('Автоматический обход не проверяет домены .ru и .рф. Явные маршруты и прямые исключения сохраняются. Российские сайты в других зонах можно добавить в прямые исключения. Некоторые списки и исключения по устройствам приостанавливают автоматическую проверку; поддерживаемые списки блокировки доменов работают вместе с ней.')),
             status.active && !status.healthy ? node('p','at-inline-error',label('Проверка запускается или недоступна.')) : status.suspended ? node('p','at-inline-error',label('Проверка приостановлена: текущие правила нельзя безопасно определить по журналу.')) : label(''),
-            node('h3','',label('Временно через прокси')),
-            node('div','at-privacy-list',active.length ? active : [node('p','at-footnote',label(status.active ? 'Пока нет адресов.' : 'Режим не запущен.'))]),message
-        ]),node('div','at-actions',[self.button('Сохранить и применить',function(){return result(api.adaptiveSettings(enabled.checked,select.value)).then(function(){ui.hideModal();return self.data.running ? self.action('apply') : self.reload();}).catch(function(e){message.textContent=e.message;});},'primary',self.busy()),atlasElement('button',{'class':'btn',click:ui.hideModal},'Закрыть')])]);
+            node('h3','',label('Временно через прокси · '+(status.domains || []).length+' / '+(s.adaptive_domain_limit || 1000))),
+            (status.domains || []).length ? list : node('p','at-footnote',label(status.active ? 'Пока нет адресов.' : 'Режим не запущен.')),next,message
+        ]),node('div','at-actions',[self.button('Сохранить и применить',function(){var n=Number(limit.value);if(!Number.isInteger(n) || n<1 || n>1000){message.textContent='Укажите от 1 до 1000 доменов.';return;}return result(api.adaptiveSettings(enabled.checked,select.value,n)).then(function(){ui.hideModal();return self.data.running ? self.action('apply') : self.reload();}).catch(function(e){message.textContent=e.message;});},'primary',self.busy()),atlasElement('button',{'class':'btn',click:ui.hideModal},'Закрыть')])]);
     },
     routingPage: function() {
         var self = this, d = self.data, s = d.settings;

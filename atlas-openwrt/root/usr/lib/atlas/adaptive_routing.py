@@ -442,7 +442,7 @@ def direct_tls_probe(host, address, timeout=1.6, *, context=None):
         return False
 
 
-def atlas_verifier(settings, proxy_port, username, password, *, require_direct_failure=False):
+def atlas_verifier(settings, proxy_port, username, password, *, require_direct_failure=False, report_direct=False):
     """Prepare a fail-closed probe using the current configured DoH service."""
     def verify(host):
         current=settings()
@@ -465,7 +465,7 @@ def atlas_verifier(settings, proxy_port, username, password, *, require_direct_f
             # fail before a stalled site can be considered for proxy routing.
             with ThreadPoolExecutor(max_workers=len(targets)) as pool:
                 direct_results=list(pool.map(lambda address:direct_tls_probe(host,address),targets))
-            if any(direct_results):return False
+            if any(direct_results):return 'direct' if report_direct else False
         return any(tunnel_tls_probe(host,address,proxy_port,username,password) for address in targets)
     return verify
 
@@ -478,6 +478,7 @@ class AdaptivePolicy:
         self.cooldown, self.ttl, self.maximum, self.max_probes = cooldown, ttl, maximum, max_probes
         self.failures, self.last_probe, self.active = {}, {}, {}
         self.probes = deque()
+        self.rotate = False
 
     def reserve(self, line, *, minimum_failures=None):
         """Admit work on the policy thread, before starting any I/O."""
@@ -499,7 +500,7 @@ class AdaptivePolicy:
             self.probes.popleft()
         threshold=self.threshold if minimum_failures is None else minimum_failures
         if (len(seen) < threshold or now-self.last_probe.get(host, -float('inf')) < self.cooldown
-                or len(self.probes) >= self.max_probes or len(self.active) >= self.maximum):
+                or len(self.probes) >= self.max_probes or (not self.rotate and len(self.active) >= self.maximum)):
             return None
         self.probes.append(now)
         self.last_probe[host] = now
@@ -522,7 +523,8 @@ class AdaptivePolicy:
 
     def activate(self, host):
         if len(self.active) >= self.maximum:
-            return None
+            if not self.rotate:return None
+            del self.active[next(iter(self.active))]
         # No broadening to parent domains, other sites, IPs or subnets.
         self.active[host] = self.now() + self.ttl
         self.failures.pop(host, None)
@@ -559,12 +561,25 @@ class AdaptivePolicy:
 class AdaptiveWorker:
     """Bounded event queue; the engine never waits for a connectivity probe."""
     def __init__(self, path, settings, verifier, *, policy=None, suppressed=lambda: set(),
-                 connection_snapshot=None, stall_verifier=None, retry_connection=None):
+                 connection_snapshot=None, stall_verifier=None, retry_connection=None, recheck=None):
         self.path=Path(path)
         self.settings=settings
         self.verifier=verifier
         self.suppressed=suppressed
         self.policy=policy or AdaptivePolicy()
+        self.recheck=recheck
+        self.promoted=set()
+        self.due={}
+        self.next_check=0
+        self.memory=self.path.with_name('adaptive-memory.json')
+        self.saved=None
+        self.checked_settings=None
+        self.list_stamp=None
+        self.dirty=True
+        if recheck:
+            self.policy.maximum=settings().get('adaptive_domain_limit',self.policy.maximum if policy else 1000)
+            self.policy.ttl=86400
+            self.policy.rotate=True
         self.observer=FailureObserver(settings)
         self.stalls=StalledConnectionObserver()
         self.connection_snapshot=connection_snapshot
@@ -578,6 +593,7 @@ class AdaptiveWorker:
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.monitor_thread=None
         self.pending=set()
+        self.lookups=deque()
         self.completed=queue.Queue(maxsize=2)
 
     def offer(self, line):
@@ -671,6 +687,14 @@ class AdaptiveWorker:
 
     def _schedule(self, host, address, stalled):
         if not host or host in self.pending or host in self.policy.active:return
+        # Reject bursts before an expensive external SRS lookup. The policy
+        # owner is the only thread reserving slots. Keep denied names out
+        # of the network probe budget, but bound their match work as well.
+        now=self.policy.now()
+        if now-self.policy.last_probe.get(host,-float('inf'))<self.policy.cooldown:return
+        while self.lookups and now-self.lookups[0]>=60:self.lookups.popleft()
+        if len(self.lookups)>=self.policy.max_probes*2:return
+        self.lookups.append(now)
         if not self._allowed(host,address):return
         synthetic='connection: open connection to '+host+':443 using outbound/direct[direct]: observed'
         if self.policy.reserve(synthetic,minimum_failures=1)!=host:return
@@ -680,8 +704,121 @@ class AdaptiveWorker:
         except RuntimeError:
             self.pending.discard(host)
 
+    @staticmethod
+    def _stamp(settings):
+        return [list(_block_list_identity(x) or ()) for x in settings.get('remote_lists',[])
+                if x.get('enabled') and x.get('policy')=='dnsblock']
+
+    def _maintain(self,settings,denied):
+        # The settings provider returns a new snapshot on a state change.
+        # Only stat the binary lists; never spawn a matcher for every cached name.
+        stamp=self._stamp(settings)
+        active=self.policy.active
+        count=len(active)
+        if stamp!=self.list_stamp or settings is not self.checked_settings:
+            if (self.list_stamp is not None and stamp!=self.list_stamp) or suspension_reason(settings) or (
+                    self.checked_settings and self.checked_settings.get('bypass_cidrs',[])!=settings.get('bypass_cidrs',[])):
+                active.clear()
+            else:
+                local=dict(settings,remote_lists=[])
+                for host in list(active):
+                    if not may_probe(host,local):del active[host]
+            self.list_stamp=stamp
+            self.checked_settings=settings
+            self.policy.maximum=settings.get('adaptive_domain_limit',self.policy.maximum)
+            while len(active)>self.policy.maximum:del active[next(iter(active))]
+        for name in denied:active.pop(name,None)
+        self.policy.expire()
+        if count!=len(active):self.dirty=True
+        if self.dirty:self._save()
+        self._refresh_one()
+
+    def _restore(self):
+        # /var/run lives in RAM on OpenWrt. Monotonic deadlines survive
+        # service restarts and are unaffected by clock synchronization.
+        try:
+            info=self.memory.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size>524288 or (os.name=='posix' and info.st_mode & 0o077):return
+            data=json.loads(self.memory.read_bytes())
+            settings=self.settings()
+            if data['section']!=settings.get('adaptive_proxy_section','') or data['excluded']!=settings.get('bypass_cidrs',[]):return
+            stamp=self._stamp(settings)
+            if len(data['entries'])>1000:return
+            if data.get('lists',[])!=stamp or suspension_reason(settings):return
+            self.list_stamp=stamp
+            local=dict(settings,remote_lists=[])
+            denied=self.suppressed()
+            now=self.policy.now()
+            for host,end,due,promoted in data['entries'][-self.policy.maximum:]:
+                if type(end) not in (int,float) or not now<end<=now+604800:continue
+                if type(due) not in (int,float) or not 0<=due<=end:continue
+                if not isinstance(host,str) or not DOM.fullmatch(host):continue
+                line='connection: open connection to '+host+':443 using outbound/direct[direct]: observed'
+                if failed_hostname(line)==host and host not in denied and may_probe(host,local):
+                    self.policy.active[host]=end
+                    self.due[host]=due
+                    if promoted:self.promoted.add(host)
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            self.policy.active.clear()
+            self.due.clear()
+
+    def _save(self):
+        try:
+            active=self.policy.active
+            self.due={h:self.due[h] for h in active}
+            self.promoted.intersection_update(active)
+            rows=[(h,end,self.due[h],h in self.promoted) for h,end in active.items()]
+            settings=self.checked_settings or self.settings()
+            data={'section':settings.get('adaptive_proxy_section',''),'excluded':settings.get('bypass_cidrs',[]),'lists':self.list_stamp or [],'entries':rows}
+            if data==self.saved:
+                self.dirty=False
+                return
+            if rows:
+                fd,tmp=tempfile.mkstemp(dir=self.memory.parent)
+                try:
+                    with os.fdopen(fd,'w') as stream:json.dump(data,stream)
+                    os.replace(tmp,self.memory)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+            else:self.memory.unlink(missing_ok=True)
+            self.saved=data
+            self.dirty=False
+        except (OSError,ValueError,TypeError,KeyError):pass
+
+    def _refresh_one(self):
+        now=self.policy.now()
+        if self.pending or not self.queue.empty() or now<self.next_check:return
+        host=min(self.due,key=self.due.get,default=None)
+        if not host or self.due[host]>now or host not in self.policy.active:return
+        self.next_check=now+60
+        self.pending.add(host)
+        def run_check():
+            result=None
+            try:
+                if not self.stop.is_set() and host not in self.suppressed():
+                    result=self.recheck(host)
+            except Exception:pass
+            finally:self.completed.put_nowait((host,None,result,'refresh'))
+        try:threading.Thread(target=run_check,daemon=True).start()
+        except RuntimeError:self.pending.discard(host)
+
+    def _finish_refresh(self,host,result):
+        now=self.policy.now()
+        end=self.policy.active.get(host,0)
+        if end<=now:return
+        self.dirty=True
+        if result=='direct' or host in self.suppressed() or not may_probe(host,self.settings()):
+            del self.policy.active[host]
+            return
+        # Promote once. A background probe must never renew a site forever.
+        if result is True and host not in self.promoted:
+            self.promoted.add(host)
+            end=self.policy.active[host]=now+604800
+        self.due[host]=min(end,now+(86400 if result is True else 3600))
+
     def _run(self):
         last_rules=self.policy.rules()
+        if self.recheck:self._restore()
         next_refresh=0
         next_heartbeat=0
         while not self.stop.is_set():
@@ -696,21 +833,30 @@ class AdaptiveWorker:
                         completed=None
                         self._schedule(*self.queue.get(timeout=.1 if self.pending else .25))
                 if completed:
-                    host,address,success=completed
+                    host,address,success=completed[:3]
                     self.pending.discard(host)
-                    if success and not self.stop.is_set() and self._allowed(host,address):
-                        self.policy.activate(host)
+                    if len(completed)==4:
+                        self._finish_refresh(host,success)
+                    elif success and not self.stop.is_set() and self._allowed(host,address):
+                        if self.policy.activate(host) and self.recheck:
+                            self.dirty=True
+                            self.promoted.discard(host)
+                            self.due[host]=self.policy.active[host]-64800
             except queue.Empty:pass
             except (OSError,ValueError,TypeError):pass
+            if self.recheck and not self.dirty and time.monotonic()<next_refresh:continue
             if time.monotonic()>=next_refresh:
                 self.observer.prune()
                 try:
                     exclusions=self.suppressed();current_settings=self.settings()
-                    for name in list(self.policy.active):
-                        if name in exclusions or not may_probe(name,current_settings):
-                            del self.policy.active[name]
+                    if self.recheck:self._maintain(current_settings,exclusions)
+                    else:
+                        for name in list(self.policy.active):
+                            if name in exclusions or not may_probe(name,current_settings):
+                                del self.policy.active[name]
                 except (OSError,ValueError,TypeError):
                     self.policy.active.clear()
+                    self.dirty=True
                 next_refresh=time.monotonic()+1
             if time.monotonic()>=next_heartbeat:
                 try:
@@ -726,7 +872,9 @@ class AdaptiveWorker:
                 next_heartbeat=time.monotonic()+5
             # Preserve the last valid file on any writer error and let a later
             # iteration retry, instead of interrupting the engine's traffic.
+            count=len(self.policy.active)
             current=self.policy.rules()
+            if count!=len(self.policy.active):self.dirty=True
             if current!=last_rules:
                 try:
                     self.policy.write_rules(self.path)

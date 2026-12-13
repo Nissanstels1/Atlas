@@ -62,7 +62,7 @@ METHODS = {'status': {}, 'save_subscription': {'id': '', 'name': '', 'url': '', 
            'import_rules': {'content': '', 'target': ''},
            'action': {'operation': '', 'id': ''}, 'monitor': {}, 'dashboard_access': {}, 'section_dashboard': {}, 'section_select': {'id':'','group':'','member':''},
            'connection_rule': {'operation':'', 'section':'', 'id':'', 'target':{}},
-           'adaptive_rule': {'operation':'', 'host':''}, 'adaptive_settings': {'enabled':False, 'section':''}, 'adaptive_list': {}}
+           'adaptive_rule': {'operation':'', 'host':''}, 'adaptive_settings': {'enabled':False, 'section':'', 'limit':1000}, 'adaptive_list': {}}
 
 
 def stored_config_dir(settings):
@@ -151,7 +151,7 @@ def adaptive_status(running, settings=None):
             healthy=True
             suspended=reason
     return {'active':bool(active),'healthy':bool(healthy),'suspended':suspended if suspended in ('mode','devices','lists','sections') else '',
-            'domains':[x for x in domains[:100] if isinstance(x,str)]}
+            'domains':[x for x in domains[:1000] if isinstance(x,str)]}
 
 
 def adaptive_remove(hostname):
@@ -161,7 +161,7 @@ def adaptive_remove(hostname):
         raise AtlasError('Автоматическое правило уже удалено')
     with named_lock('adaptive-suppressed.lock',True):
         active=adaptive_suppressed()
-        if len(active)>=100 and hostname not in active:
+        if len(active)>=1000 and hostname not in active:
             raise AtlasError('Слишком много временных исключений')
         now=int(time.time())
         records=read_json(DATA/'adaptive-suppressed.json',{})
@@ -2872,6 +2872,7 @@ def dispatch(method, args):
         if method == 'adaptive_settings':
             current['settings']['adaptive_proxy_enabled']=args.get('enabled')
             current['settings']['adaptive_proxy_section']=args.get('section')
+            if 'limit' in args:current['settings']['adaptive_domain_limit']=args['limit']
             current['settings']=validate_settings(current['settings'])
             atomic(STATE,current)
             return {'ok':True}
@@ -3567,6 +3568,7 @@ def supervise_engine():
                 stalled_verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True)
                 adaptive_worker=AdaptiveWorker(RUN/'adaptive-rules.json',adaptive_settings,verifier,suppressed=adaptive_suppressed,
                     connection_snapshot=lambda:clash_request('GET','/connections',timeout=2),stall_verifier=stalled_verifier,
+                    recheck=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True,report_direct=True),
                     retry_connection=lambda ident:clash_request('DELETE','/connections/'+ident,timeout=1))
         dns_inbound=next((x for x in config.get('inbounds',[]) if x.get('tag')=='dhcp-dns'),None)
         if current['settings']['dhcp_dns_enabled'] and not dns_inbound:

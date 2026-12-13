@@ -10,16 +10,18 @@ import tempfile
 import urllib.request
 
 FILES = (
+    ('root/usr/lib/atlas/core.py',
+     '4597f1e7aeb29fc90eb5e325259d3b8ca39465ab77d4a6214312bf57cabdcb7c'),
     ('root/usr/lib/atlas/atlas.py',
-     'b998e1dfcaac020abb59f228dce57a8f0db128fbe0377e7bbe8d1fb489b136b6'),
+     '18c0431528b9baf75f5f9b27f1e414da0a333725a8928145c3b991f492799a8e'),
     ('root/usr/lib/atlas/adaptive_routing.py',
-     'fcef067a5d0435ec63c19dae61878664e5ebff3cde50c8cce6448e0101f513a7'),
+     'd67b28cd6d4aaa7dd998f53669909be90cdfe579c325bc21b8def14a37389a48'),
     ('root/www/luci-static/resources/view/atlas/overview.js',
-     '2ec8d4c3cd564cf49bdb1cd2f7b86d1b54ab5cc6e7196d44c775ee0b4e098495'),
-    ('root/www/luci-static/resources/view/atlas/overview_2ec8d4c3.js',
-     '2ec8d4c3cd564cf49bdb1cd2f7b86d1b54ab5cc6e7196d44c775ee0b4e098495'),
+     '9d268d2591acd92ec55331ab987b6ba97b0e9384e38613cefdf1cead6a2a387f'),
+    ('root/www/luci-static/resources/view/atlas/overview_9d268d25.js',
+     '9d268d2591acd92ec55331ab987b6ba97b0e9384e38613cefdf1cead6a2a387f'),
     ('root/usr/share/luci/menu.d/luci-app-atlas.json',
-     '5022bdb14f6c6b56f3691534553f71fc04c74ed8a0c84be0b02b0d39624f2ee2'),
+     'e873dd1d090cc18a97912785977c94ea290742f0333d424d7db3897d7a2374ac'),
 )
 
 

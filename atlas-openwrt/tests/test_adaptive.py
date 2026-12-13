@@ -26,6 +26,26 @@ class AdaptiveConfigTests(unittest.TestCase):
         self.assertTrue(any(r.get('domain_suffix')==['user-selected.ru'] and r.get('outbound')=='proxy' for r in rules))
         self.assertTrue(any('ads.example.ru' in r.get('domain_suffix',[]) and r.get('action')=='reject' for r in cfg['dns']['rules']))
 
+    def test_ads_precede_proxy_and_direct_with_or_without_fakeip(self):
+        for fake in (False,True):
+            state=state_with_node()
+            source=dict(id='a'*16,name='ads',url='https://example.org/ads.srs',
+                        format='srs',enabled=True,policy='dnsblock',srs_cached=True)
+            state['settings'].update(adaptive_proxy_enabled=True,fakeip=fake,
+                domains=['example.org'],blocked_domains=['ads.example.org'],
+                remote_lists=[source],routed_source_ips=['192.168.1.25/32'])
+            with patch.object(adaptive_routing,'suspension_reason',return_value=''):
+                cfg=core.make_config(state)
+            for key,match in [('domain_suffix',['ads.example.org']),('rule_set',['rules_'+'a'*16])]:
+                for group in ('dns','route'):
+                    rules=cfg[group]['rules']
+                    hits=[i for i,r in enumerate(rules) if r.get(key)==match and r['action']=='reject']
+                    self.assertEqual(len(hits),1)
+                    self.assertTrue(all(i>hits[0] for i,r in enumerate(rules) if r.get('action')=='route'))
+                    if group=='dns':self.assertTrue(rules[hits[0]]['no_drop'])
+            self.assertEqual(state['settings']['domains'],['example.org'])
+            self.assertEqual(state['settings']['remote_lists'][0]['policy'],'dnsblock')
+
     def test_disabled_configuration_unchanged(self):
         state=state_with_node();cfg=core.make_config(state)
         self.assertFalse(any(x.get('tag')=='adaptive-probe' for x in cfg['inbounds']))
@@ -74,9 +94,15 @@ class AdaptiveConfigTests(unittest.TestCase):
         writes=[]
         with patch.object(atlas,'locked',return_value=contextlib.nullcontext()),patch.object(atlas,'active_job',return_value={}), \
              patch.object(atlas,'state',return_value=copy.deepcopy(state)),patch.object(atlas,'atomic',side_effect=lambda p,v:writes.append(copy.deepcopy(v))):
-            self.assertTrue(atlas.dispatch('adaptive_settings',{'enabled':True,'section':''})['ok'])
+            self.assertTrue(atlas.dispatch('adaptive_settings',{'enabled':True,'section':'','limit':325})['ok'])
         self.assertEqual(writes[0]['settings']['bypass_domains'],['bank.example.com'])
         self.assertTrue(writes[0]['settings']['adaptive_proxy_enabled'])
+        self.assertEqual(writes[0]['settings']['adaptive_domain_limit'],325)
+
+    def test_domain_limit_validation(self):
+        self.assertEqual(core.validate_settings({})['adaptive_domain_limit'],1000)
+        for value in (0,-1,1001,False,1.5,'100'):
+            with self.assertRaises(core.AtlasError):core.validate_settings({'adaptive_domain_limit':value})
 
     def test_unapplied_direct_exception_removal_suspends_probes(self):
         original=state_with_node();original['settings'].update(adaptive_proxy_enabled=True,bypass_domains=['bank.example.com'])
@@ -194,7 +220,7 @@ class AdaptiveConfigTests(unittest.TestCase):
     def test_saved_but_unapplied_enable_does_not_break_old_engine(self):
         applied=state_with_node();config=core.make_config(applied)
         saved=copy.deepcopy(applied);saved['settings']['adaptive_proxy_enabled']=True
-        class Child:pass
+        class Child:stderr=None
         with tempfile.TemporaryDirectory() as temp:
             run=Path(temp);statepath=run/'state.json';configpath=run/'config.json'
             config['experimental']['cache_file']['path']=str(run/'missing'/'cache.db')
@@ -204,7 +230,7 @@ class AdaptiveConfigTests(unittest.TestCase):
                  patch.object(atlas,'prepare_engine_start',side_effect=lambda c:c),patch.object(atlas,'check'), \
                  patch.object(atlas.subprocess,'Popen',return_value=Child()) as popen,patch.object(start_guard,'supervise',return_value=0):
                 self.assertEqual(atlas.supervise_engine(),0)
-                self.assertIsNone(popen.call_args.kwargs['stderr'])
+                self.assertEqual(popen.call_args.kwargs['stderr'],atlas.subprocess.PIPE)
                 self.assertTrue((run/'missing').is_dir())
 
     def test_saved_but_unapplied_disable_filters_debug_and_clears_rules(self):
