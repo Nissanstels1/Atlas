@@ -32,6 +32,7 @@ from sections import section_dashboard, choose_section, test_section
 from planner import safe_config, explain_route, conflicts
 from firewall_diag import inspect as inspect_firewall
 from version import VERSION
+import network_policy
 from backups import MAX_BACKUP_BYTES, make_backup, restore_state
 from urllib.parse import urlsplit, quote, urlencode
 from download_policy import DownloadPolicy
@@ -634,6 +635,9 @@ def remember_auto_history(proxies):
         misses=saved.get('misses',{}) if old else {}
         quality=traffic_quality()
         new_misses={}
+        now=time.monotonic()
+        old_holds=saved.get('holds',{}) if old else {}
+        holds={k:t for k,t in old_holds.items() if k in proxies and type(t) in (float,int) and now<t<=now+180}
         for tag,entry in proxies.items():
             if not isinstance(tag,str) or not re.fullmatch(r'(?:[a-f0-9]{32}|section_[a-f0-9]{16}_[a-f0-9]{32})',tag):continue
             prior=old.get(tag,[])
@@ -653,9 +657,13 @@ def remember_auto_history(proxies):
             elif prior:
                 count=misses.get(tag,0)
                 new_misses[tag]=count if count<0 else -min(3,count+1)
+                if count>=1:holds[tag]=now+180
             if prior:current[tag]=prior
         if set(current)!=set(old):changed=True
-        if changed or misses!=new_misses:atomic(path,{'generation':generation,'samples':current,'misses':new_misses})
+        for key in holds:
+            if key in output and output[key].get('history'):output[key]=dict(output[key],hold=holds[key])
+        if changed or misses!=new_misses or holds!=old_holds:
+            atomic(path,{'generation':generation,'samples':current,'misses':new_misses,'holds':holds})
         return output
     except (OSError,ValueError,TypeError,OverflowError):return proxies
 
@@ -704,6 +712,10 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
         # eligible only after every primary failed these same fresh criteria.
         reserve_rank = reserve_order.get(node['key'], 0)
         candidates.append((reserve_rank, country_rank, score, recent, node['key']))
+    if settings['auto_strategy']=='smart':
+        clock=time.monotonic()
+        healthy=[x for x in candidates if max(proxies[x[4]].get('hold',0),proxies[x[4]].get('quality',{}).get('hold',0))<=clock]
+        if healthy:candidates=healthy
     favorite=settings.get('favorite_profile','')
     if favorite and any(item[4]==favorite for item in candidates):
         return favorite
@@ -880,7 +892,7 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed):
                     if len(checked)>=4:continue
                     history=observed.get(key,{}).get('history') or []
                     sample=history[-1] if history else {}
-                    if missing and fresh_auto_sample(sample,policy):
+                    if (missing or policy.get("warm_reserve")) and ready_sample(sample,policy):
                         stamp=datetime.datetime.fromisoformat(sample['time'].replace('Z','+00:00')).timestamp()
                         if 0<=time.time()-stamp<=60:
                             checked[key]=sample['delay']
@@ -911,10 +923,31 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed):
     return True
 
 
+def ready_sample(sample,policy,age=60):
+    if not fresh_auto_sample(sample,policy):return False
+    stamp=datetime.datetime.fromisoformat(sample['time'].replace('Z','+00:00')).timestamp()
+    return 0<=time.time()-stamp<=age
+
+def standby_candidates(plans,groups,live):
+    active={v[0] for v in plans.values()}
+    pending=[]
+    for tag,(_,choices) in plans.items():
+        policy=groups[tag][2]
+        if not choices or not policy.get('warm_reserve'):continue
+        key=choices[0]
+        if key in active or key not in live or key not in (live.get(tag,{}).get('all') or []):continue
+        history=live[key].get('history') or []
+        if history and ready_sample(history[-1],policy,50):continue
+        token=(key,policy['urltest_url'])
+        if token not in pending:pending.append(token)
+    return pending
+
 def watch_favorite_failure(stop,signal=None):
     """Pre-rank local measurements. Only probe on evidence of a failure."""
     from quality import Traffic
     meter=Traffic()
+    standby_at=time.monotonic()+60
+    cursor=0
     sample_at=0
     cached=None;stamp=None;plans={};refresh=0;retry={};next_attempt=0
     while True:
@@ -965,6 +998,14 @@ def watch_favorite_failure(stop,signal=None):
                     automatic_select_from_worker(stop)
                 refresh=0
                 break
+            else:
+                if settings.get('warm_reserve') and not events and now>=standby_at:
+                    standby_at=now+60
+                    pending=standby_candidates(plans,groups,proxies)
+                    if pending and not stop.is_set():
+                        token=pending[cursor%len(pending)]
+                        cursor+=1
+                        threading.Thread(target=reserve_check,args=token,daemon=True).start()
         except (AtlasError,OSError,ValueError,TypeError,KeyError,http.client.HTTPException,subprocess.SubprocessError):
             next_attempt=time.monotonic()+2
             continue
@@ -1318,6 +1359,30 @@ def claim_recovery_attempt():
     return True
 
 
+def recover_dns_listener(settings):
+    # Only repair a managed listener that has actually answered before.
+    if not settings.get('dhcp_dns_enabled') or not list(Path('/etc/rc.d').glob('S*dnsmasq')):
+        return
+    marker=RUN/'dns-listener.json'
+    prev=read_json(marker,{})
+    now=time.monotonic()
+    if network_policy.local_dns_alive():
+        if not prev.get('ready'):atomic(marker,{'ready':True})
+        return
+    if not prev:return
+    updated,restart=network_policy.recovery_step(prev,now,False)
+    if updated!=prev:atomic(marker,updated)
+    if not restart:return
+    if not claim_recovery_attempt():return {'ok':False,'reason':'dns-restart-limit'}
+    atomic(marker,{'at':now,'count':0})
+    try:
+        proc=run(['/etc/init.d/dnsmasq','restart'],20)
+        time.sleep(1)
+        ok=proc.returncode==0 and network_policy.local_dns_alive()
+    except (OSError,subprocess.TimeoutExpired):ok=False
+    return {'ok':ok,'reason':'dns-restored' if ok else 'dns-unavailable'}
+
+
 def healthcheck():
     """Bounded watchdog: validate and restart only an enabled Atlas service."""
     enabled = Path('/etc/rc.d/S99atlas').exists()
@@ -1361,7 +1426,7 @@ def healthcheck():
         if launch.get('stage') in ('restoring-dns','starting','waiting-clock','connecting-dns') and 0 <= time.monotonic()-launch.get('monotonic',0) < 90:
             return {'ok':True,'reason':'starting'}
         if wait_engine_ready(attempts=2):
-            return {'ok': True, 'reason': 'healthy'}
+            return recover_dns_listener(current['settings']) or {'ok': True, 'reason': 'healthy'}
     if not claim_recovery_attempt():
         return {'ok': False, 'reason': 'restart-limit'}
     try:
@@ -2851,6 +2916,8 @@ def public_status():
             'auto_selection': read_json(RUN / 'auto-selection.json', {}),
             'startup': read_json(RUN/'startup.json',{}), 'last_start_failure': read_json(DATA/'last-start-failure.json',{}),
             'adaptive_proxy': {'active':adaptive['active'], 'healthy':adaptive['healthy'], 'suspended':adaptive['suspended'], 'count':len(adaptive['domains'])},
+            'route_conflicts':network_policy.conflicts(current['settings']),
+            'recommended_mtu':network_policy.tun_mtu(dict(current['settings'],tun_mtu=0)),
             'upgrade_info':read_json(RUN/'upgrade-info.json',{}), 'watchdog': read_json(RUN / 'watchdog.json', {}), 'version': VERSION, 'autostart': os.name=='posix' and os.access('/etc/rc.d/S99atlas',os.X_OK)}
 
 
@@ -3714,7 +3781,7 @@ def supervise_engine():
                 os._exit(126)
             if os.getppid()!=parent_pid:
                 os._exit(126)
-        child=subprocess.Popen([BINARY,'run','-c',str(CONFIG)],stdin=subprocess.DEVNULL,preexec_fn=child_setup,
+        child=subprocess.Popen([BINARY,'run','-c',str(CONFIG)],stdin=subprocess.DEVNULL,preexec_fn=child_setup,env=dict(os.environ,ATLAS_AUTO_QUIC='1' if current['settings'].get('auto_quic') else '0'),
                                stderr=subprocess.PIPE)
         if child.stderr:
             if adaptive_worker:adaptive_worker.start()

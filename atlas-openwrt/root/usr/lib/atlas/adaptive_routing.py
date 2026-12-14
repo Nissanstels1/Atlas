@@ -100,7 +100,7 @@ class FailureObserver:
 
 
 class StalledConnectionObserver:
-    """Track bounded direct TLS candidates that have sent bytes but received none."""
+    """Track stalled direct TLS handshakes, including repeated partial replies."""
     def __init__(self, *, now=time.monotonic, wait=.75, maximum=512):
         self.now,self.wait,self.maximum=now,wait,maximum
         self.pending=OrderedDict()
@@ -117,7 +117,7 @@ class StalledConnectionObserver:
             sent=connection.get('upload');received=connection.get('download')
             if (not isinstance(host,str) or not isinstance(network,str) or network.lower()!='tcp' or str(port)!='443'
                 or len(chains)!=1 or not isinstance(chains[0],str) or chains[0].lower()!='direct'
-                or type(sent) is not int or not 0<sent<=65536 or type(received) is not int or not (received==0 or 5<=received<=1536)):continue
+                or type(sent) is not int or not 0<sent<=65536 or type(received) is not int or not (received==0 or 5<=received<=1536 or (sent>=512 and 1536<received<=8192))):continue
             host=host.lower().rstrip('.')
             if not failed_hostname('connection: open connection to '+host+':443 using outbound/direct[direct]: x'):continue
             address=meta.get('destinationIP')
@@ -132,8 +132,12 @@ class StalledConnectionObserver:
             # Reset on progress and never interrupt a partial response.
             if old is None or old[:2]!=(host,address) or old[4:]!=(sent,received):
                 self.pending[identity]=(host,address,now,False,sent,received)
-            elif (not old[3] or now-old[2]>=15) and now-old[2]>=(max(self.wait,3) if received else self.wait):
-                self.pending[identity]=(host,address,now,True,sent,received);events.append((host,address))
+            elif (not old[3] or now-old[2]>=15) and now-old[2]>=(max(self.wait,6) if received>1536 else max(self.wait,3) if received else self.wait):
+                self.pending[identity]=(host,address,now,True,sent,received)
+                # Larger handshakes can be idle keep-alives. Require a second
+                # independent stalled transfer before even probing such a host.
+                if received<=1536 or any(k!=identity and v[0]==host and v[3] and v[5]>1536 and now-v[2]<=10 for k,v in self.pending.items()):
+                    events.append((host,address))
             self.pending.move_to_end(identity)
             while len(self.pending)>self.maximum:self.pending.popitem(last=False)
         for identity in list(self.pending):
@@ -239,7 +243,6 @@ def suspension_reason(settings):
     for section in settings.get('sections',[]):
         if not section.get('enabled'):continue
         if section.get('exclude_source_ips') or section.get('exclude_cidrs'):return 'sections'
-        if section.get('policy') not in ('direct','exclude','block'):continue
         if any(section.get(key) for key in ('source_ips','routed_source_ips','source_interfaces','ports','networks')):
             return 'sections'
         for rule in section.get('connection_rules',[]):
@@ -254,7 +257,7 @@ def may_probe(host, settings):
     if suspension_reason(settings):return False
     # The automatic fallback must never infer that Russian public services
     # should move to a foreign proxy. Explicit user proxy rules still apply.
-    if matches(host.lower().rstrip('.'), ('ru','xn--p1ai')):return False
+    if matches(host.lower().rstrip('.'), ('ru','xn--p1ai','avito.st')):return False
     protected=(list(settings.get('domains',[]))+list(settings.get('bypass_domains',[]))+list(settings.get('blocked_domains',[]))+
                [x for x in (settings.get('custom_dns_sni'),settings.get('bootstrap_dns_sni'),
                             'cloudflare-dns.com','dns.adguard-dns.com') if isinstance(x,str) and x])
@@ -264,7 +267,6 @@ def may_probe(host, settings):
     for section in settings.get('sections',[]):
         if not section.get('enabled'):continue
         if matches(host, section.get('exclude_domains',[])):return False
-        if section.get('policy') not in ('direct','exclude','block'):continue
         if matches(host,section.get('domains',[])):return False
         for rule in section.get('connection_rules',[]):
             if matches(host,rule.get('domains',[])):return False
@@ -463,10 +465,16 @@ def atlas_verifier(settings, proxy_port, username, password, *, require_direct_f
         # Two addresses avoid treating a single unavailable CDN endpoint as a
         # blocked domain. No direct test is needed for explicit dial failures.
         targets=addresses[:2]
-        if require_direct_failure:
-            # Try the bounded direct destinations at the same time. Both must
-            # fail before a stalled site can be considered for proxy routing.
-            with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        if not targets:return False
+        from concurrent.futures import wait,as_completed
+        pool=ThreadPoolExecutor(max_workers=4)
+        try:
+            def check(ip):
+                if not may_probe(host,settings()) or not TUNNEL_SLOTS.acquire(False):return False
+                try:return tunnel_tls_probe(host,ip,proxy_port,username,password)
+                finally:TUNNEL_SLOTS.release()
+            jobs=[]
+            if require_direct_failure:
                 samples=tuple(latency)
                 timeout=min(2.8,max(.95,4*max(samples))) if len(samples)>=4 else 1.6
                 def direct(address):
@@ -474,26 +482,23 @@ def atlas_verifier(settings, proxy_port, username, password, *, require_direct_f
                     ok=direct_tls_probe(host,address,timeout=timeout)
                     if ok:latency.append(time.monotonic()-started)
                     return ok
-                direct_results=list(pool.map(direct,targets))
-            if any(direct_results):return 'direct' if report_direct else False
-        if not targets or not may_probe(host,settings()):return False
-        # Probe both confirmed public destinations concurrently, bounded per worker.
-        from concurrent.futures import wait,as_completed
-        pool=ThreadPoolExecutor(max_workers=2)
-        try:
-            def check(ip):
-                if not TUNNEL_SLOTS.acquire(False):return False
-                try:return tunnel_tls_probe(host,ip,proxy_port,username,password)
-                finally:TUNNEL_SLOTS.release()
-            jobs=[pool.submit(check,targets[0])]
+                pending={pool.submit(direct,ip) for ip in targets}
+                done,pending=wait(pending,timeout=.45)
+                if any(f.result() for f in done):return 'direct' if report_direct else False
+                # Overlap the proxy handshake only with slow direct checks.
+                if pending:
+                    jobs.append(pool.submit(check,targets[0]))
+                    for f in as_completed(pending):
+                        if f.result():return 'direct' if report_direct else False
+            if not may_probe(host,settings()):return False
+            if not jobs:jobs.append(pool.submit(check,targets[0]))
             if len(targets)>1:
                 done,_=wait(jobs,timeout=.25)
                 if done and jobs[0].result():return True
-                if not may_probe(host,settings()):return False
                 jobs.append(pool.submit(check,targets[1]))
             return any(f.result() for f in as_completed(jobs))
         finally:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=False,cancel_futures=True)
     return verify
 
 

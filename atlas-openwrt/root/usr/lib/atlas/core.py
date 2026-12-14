@@ -11,6 +11,7 @@ import secrets
 import socket
 import uuid
 import engine_features
+from network_policy import tun_mtu
 from outbounds import outbound_graph, namespace_graph, validate_references
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -1074,7 +1075,7 @@ def defaults():
         'udp_over_tcp': False, 'udp_over_tcp_version': 2,
         'interface_monitoring': False, 'monitored_interfaces': [], 'interface_reload_delay_ms': 2000, 'default_interface': '', 'log_level': 'warn',
         'dns_filter': 'cloudflare', 'fakeip': False, 'direct_fakeip_doh': False, 'dns_fallback_direct_doh': False, 'fakeip_ttl_seconds': 60, 'resolve_real_ip': False, 'browser_diagnostics': False, 'yacd_enabled': False, 'yacd_wan': False, 'yacd_listen': '127.0.0.1', 'blocked_domains': [], 'max_active_nodes': 2048,
-        'routing_excluded_ips': [], 'routed_source_ips': [], 'capture_interfaces': [], 'sections': [], 'disable_quic': False, 'exclude_ntp': False,
+        'routing_excluded_ips': [], 'routed_source_ips': [], 'capture_interfaces': [], 'sections': [], 'auto_quic': False, 'warm_reserve': False, 'disable_quic': False, 'tcp_domains': [], 'tun_mtu': 0, 'exclude_ntp': False,
         'adaptive_proxy_enabled': False, 'adaptive_proxy_section': '', 'adaptive_domain_limit': 1000,
         'kill_switch': False,
         'custom_dns_type': 'https', 'custom_dns_server': '', 'custom_dns_sni': '', 'custom_dns_path': '/dns-query',
@@ -1235,7 +1236,7 @@ def validate_settings(data):
         raise AtlasError('Некорректный флаг прокси для загрузки списков')
     if not isinstance(result['fetch_lists_subscription'], str) or (result['fetch_lists_subscription'] and not re.fullmatch('[a-f0-9]{16}', result['fetch_lists_subscription'])):
         raise AtlasError('Некорректная подписка для загрузки списков')
-    for key in ('disable_quic', 'exclude_ntp', 'kill_switch'):
+    for key in ('auto_quic','warm_reserve','disable_quic', 'exclude_ntp', 'kill_switch'):
         if type(result[key]) is not bool:
             raise AtlasError('Некорректный флаг %s' % key)
     if result['custom_dns_type'] not in ('https','tls','udp'):
@@ -1416,7 +1417,9 @@ def validate_settings(data):
             if value not in values:
                 values.append(value)
         result[key] = values
-    for key in ('domains', 'bypass_domains', 'blocked_domains', 'cidrs', 'bypass_cidrs', 'routing_excluded_ips', 'routed_source_ips'):
+    if type(result['tun_mtu']) is not int or (result['tun_mtu'] and not 1280<=result['tun_mtu']<=1500):
+        raise AtlasError('MTU должен быть от 1280 до 1500 или 0 для автовыбора')
+    for key in ('domains', 'bypass_domains', 'blocked_domains', 'tcp_domains', 'cidrs', 'bypass_cidrs', 'routing_excluded_ips', 'routed_source_ips'):
         if not isinstance(result[key], list):
             raise AtlasError('Правила должны быть массивом')
         values = []
@@ -1788,7 +1791,7 @@ def all_nodes(state, *, copy_nodes=True):
     return nodes
 
 def custom_auto_policy(settings):
-    return bool(settings.get('favorite_profile')) or settings['auto_strategy'] != 'fastest' or bool(settings['preferred_countries']) or bool(settings['min_ping_ms'] or settings['max_ping_ms']) or any(s.get('enabled',True) and s.get('site_checks') for s in settings['sections'])
+    return bool(settings.get('warm_reserve')) or bool(settings.get('favorite_profile')) or settings['auto_strategy'] != 'fastest' or bool(settings['preferred_countries']) or bool(settings['min_ping_ms'] or settings['max_ping_ms']) or any(s.get('enabled',True) and s.get('site_checks') for s in settings['sections'])
 
 
 def rank_auto_candidates(candidates, settings, previous=None):
@@ -2068,7 +2071,7 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
         if choice and outbound['type'] == 'selector' and choice in outbound['outbounds']:
             outbound['default'] = choice
     inbound = {'type': 'tun', 'tag': 'tun', 'interface_name': 'atlas0',
-               'address': ['172.31.255.1/30', 'fdfe:dcba:9876::1/126'], 'mtu': 1400,
+               'address': ['172.31.255.1/30', 'fdfe:dcba:9876::1/126'], 'mtu': tun_mtu(settings),
                'auto_route': True, 'auto_redirect': True, 'strict_route': True, 'stack': 'system'}
     if tun and settings['capture_interfaces']:
         inbound['include_interface'] = settings['capture_interfaces']
@@ -2140,6 +2143,8 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
     rules.append({'ip_is_private': True, 'action': 'route', 'outbound': 'direct'})
     if settings['routing_excluded_ips']:
         rules.append({'source_ip_cidr': settings['routing_excluded_ips'], 'action': 'route', 'outbound': 'direct'})
+    if settings['tcp_domains'] and not settings['disable_quic']:
+        rules.append({'network':'udp','port':443,'domain_suffix':settings['tcp_domains'],'action':'reject','no_drop':True})
     if settings['disable_quic']:
         rules.append({'network': 'udp', 'port': 443, 'action': 'reject'})
     if settings['exclude_ntp']:
