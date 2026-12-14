@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.33.0
+on:
+  push:
+    branches: [release-033-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified033
+          echo "f9a99cbcd96b2a800bb076b750f08fcc0955f9fe9b77d97c2567052addb819b5  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "4a37b9e148593c8eecc222f24b9fd941280dc8946f1f4dfbf3118e69488ff6fc  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.33.0-beta verified033/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.33.0 beta" --notes "Ускорение прямых подключений и DNS, выбор адресов CDN, автообход, рейтинг профилей, подготовка резерва и временный переход с QUIC на TCP. Включены изменения 0.32.0. Сохраните настройки перед установкой."
