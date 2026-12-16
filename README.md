@@ -1,5 +1,17 @@
 # Atlas 0.35.0 beta
 
+## Установка одной командой
+
+Скопируйте команду кнопкой справа и выполните в терминале OpenWrt от имени root. Перед обновлением сохраните настройки.
+
+```sh
+wget -O /tmp/atlas-install.sh https://raw.githubusercontent.com/Nissanstels1/Atlas/main/install.sh && sh /tmp/atlas-install.sh
+```
+
+[Постоянная ссылка на установщик](https://raw.githubusercontent.com/Nissanstels1/Atlas/main/install.sh) · [Все выпуски](https://github.com/Nissanstels1/Atlas/releases)
+
+Установщик сам выберет пакет для ARM64 (aarch64) или x86_64 с opkg или apk и проверит контрольную сумму. После установки откройте **LuCI → Службы → Atlas** и примените настройки.
+
 ## Новое в 0.35.0
 
 - Выберите любимый профиль и расставьте до 16 избранных в порядке резерва. При отсутствии подходящих избранных действует автовыбор.
