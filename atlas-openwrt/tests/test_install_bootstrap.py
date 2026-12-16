@@ -37,6 +37,8 @@ class BundleTests(unittest.TestCase):
                             (root/'openwrt_release').write_text("DISTRIB_RELEASE='24.10.1'\n")
                             (root/'atlas').mkdir()
                             (root/'pycache').mkdir()
+                            index=root/'cache.d92e9938.json'
+                            index.write_text('old')
                             stale=root/'pycache/version.pyc'
                             stale.write_bytes(b'old')
                             (root/'atlas/state.json').write_text('unchanged')
@@ -50,6 +52,7 @@ class BundleTests(unittest.TestCase):
                             self.assertEqual(r.returncode==0,not corrupt,r.stderr[:300])
                             self.assertEqual((root/'calls').exists(),not corrupt)
                             self.assertEqual(stale.exists(),corrupt)
+                            self.assertEqual(index.exists(),corrupt)
                             if not corrupt:
                                 self.assertEqual((root/'atlas/upgrade-backup.json').read_text(),'unchanged')
                                 self.assertEqual((root/'calls').read_text().count('luci-app-atlas'),1)

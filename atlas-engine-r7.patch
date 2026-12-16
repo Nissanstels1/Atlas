@@ -1,0 +1,1914 @@
+--- /dev/null
++++ b/common/atlas/race.go
+@@ -0,0 +1,152 @@
++package atlas
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"time"
++)
++
++type Slow struct {
++	Host  string `json:"host"`
++	Stage string `json:"stage"`
++	MS    int64  `json:"ms"`
++	At    int64  `json:"at"`
++}
++
++var slow = map[string]Slow{}
++
++func Observe(host, stage string, d time.Duration) {
++	if d < 650*time.Millisecond || host == "" || len(host) > 253 {
++		return
++	}
++	lock.Lock()
++	defer lock.Unlock()
++	k := host + "|" + stage
++	prune(slow, k, 32)
++	slow[k] = Slow{host, stage, d.Milliseconds(), time.Now().Unix()}
++}
++func Recent() []Slow {
++	lock.Lock()
++	defer lock.Unlock()
++	out := []Slow{}
++	for k, v := range slow {
++		if time.Now().Unix()-v.At > 180 {
++			delete(slow, k)
++		} else {
++			out = append(out, v)
++		}
++	}
++	return out
++}
++
++type firstConn struct {
++	net.Conn
++	host  string
++	ip    netip.Addr
++	start time.Time
++	once  sync.Once
++}
++
++func (c *firstConn) Read(p []byte) (int, error) {
++	n, e := c.Conn.Read(p)
++	if n > 0 || e != nil {
++		c.once.Do(func() {
++			now := time.Now()
++			d := now.Sub(c.start)
++			if n == 0 && d < time.Second {
++				return
++			}
++			Observe(c.host, "first", d)
++			Measured(c.host, c.ip, d, now)
++		})
++	}
++	return n, e
++}
++
++var extra = make(chan struct{}, 16)
++
++type answer struct {
++	c net.Conn
++	e error
++}
++
++func CanRace(ips []netip.Addr) bool {
++	if len(ips) < 2 || len(ips) > 32 {
++		return false
++	}
++	for _, ip := range ips {
++		if ip.BitLen() != ips[0].BitLen() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is4In6() {
++			return false
++		}
++	}
++	return true
++}
++
++// One delayed alternate, with no request bytes sent to the losing socket.
++func Race(parent context.Context, host string, ips []netip.Addr, dial func(context.Context, netip.Addr) (net.Conn, error)) (net.Conn, error) {
++	ctx, cancel := context.WithCancel(parent)
++	defer cancel()
++	ch := make(chan answer)
++	launch := func(ip netip.Addr, second bool) {
++		go func() {
++			if second {
++				defer func() { <-extra }()
++			}
++			start := time.Now()
++			c, e := dial(ctx, ip)
++			if ctx.Err() == nil {
++				d := time.Since(start)
++				Observe(host, "tcp", d)
++				if e != nil {
++					d = 5 * time.Second
++				}
++				Measured(host, ip, d, time.Now())
++			}
++			if e == nil {
++				c = &firstConn{Conn: c, host: host, ip: ip, start: start}
++			}
++			select {
++			case ch <- answer{c, e}:
++			case <-ctx.Done():
++				if c != nil {
++					c.Close()
++				}
++			}
++		}()
++	}
++	launch(ips[0], false)
++	timer := time.NewTimer(250 * time.Millisecond)
++	defer timer.Stop()
++	i, pending := 1, 1
++	for {
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-timer.C:
++			if i < len(ips) {
++				select {
++				case extra <- struct{}{}:
++					launch(ips[i], true)
++					pending++
++					i++
++				default:
++				}
++			}
++		case a := <-ch:
++			pending--
++			if a.e == nil {
++				return a.c, nil
++			}
++			if pending == 0 {
++				if i == len(ips) {
++					return nil, a.e
++				}
++				launch(ips[i], false)
++				pending++
++				i++
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/common/atlas/race_test.go
+@@ -0,0 +1,47 @@
++package atlas
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func TestAlternate(t *testing.T) {
++	a := netip.MustParseAddr("1.1.1.1")
++	b := netip.MustParseAddr("8.8.8.8")
++	if CanRace([]netip.Addr{a, netip.MustParseAddr("127.0.0.1")}) {
++		t.Fatal("local")
++	}
++	closed := make(chan bool)
++	start := time.Now()
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	c, err := Race(ctx, "cdn.example", []netip.Addr{a, b}, func(ctx context.Context, ip netip.Addr) (net.Conn, error) {
++		if ip == a {
++			<-ctx.Done()
++			close(closed)
++			return nil, ctx.Err()
++		}
++		x, y := net.Pipe()
++		go func() { defer y.Close(); y.Write([]byte("X")) }()
++		return x, nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	if time.Since(start) < 240*time.Millisecond {
++		t.Fatal("early")
++	}
++	select {
++	case <-closed:
++	case <-ctx.Done():
++		t.Fatal("pending")
++	}
++	buf := make([]byte, 1)
++	if n, _ := c.Read(buf); n != 1 {
++		t.Fatal("first byte")
++	}
++}
+--- a/common/dialer/resolve.go
++++ b/common/dialer/resolve.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"github.com/sagernet/sing-box/common/atlas"
+ 	"net"
++	"net/netip"
+ 	"sync"
+ 	"time"
+ 
+@@ -119,7 +120,11 @@
+ 		return d.dialer.DialContext(ctx, network, destination)
+ 	}
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+-	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
++	lookupStart := time.Now()
++	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
++	if meta := adapter.ContextFrom(ctx); meta != nil && meta.Outbound == "direct" {
++		atlas.Observe(destination.Fqdn, "dns", time.Since(lookupStart))
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -128,6 +133,11 @@
+ 			return N.DialSerial(ctx, d.dialer, network, destination, addresses)
+ 		}
+ 		addresses = atlas.Order(destination.Fqdn, addresses, time.Now())
++		if atlas.CanRace(addresses) {
++			return atlas.Race(ctx, destination.Fqdn, addresses, func(c context.Context, ip netip.Addr) (net.Conn, error) {
++				return d.dialer.DialContext(c, network, M.SocksaddrFrom(ip, destination.Port))
++			})
++		}
+ 		timed := timedDirect{d.dialer, destination.Fqdn}
+ 		if d.parallel {
+ 			return N.DialParallel(ctx, timed, network, destination, addresses, d.queryOptions.Strategy == C.DomainStrategyPreferIPv6, d.fallbackDelay)
+@@ -150,7 +160,11 @@
+ 		return d.dialer.ListenPacket(ctx, destination)
+ 	}
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+-	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
++	lookupStart := time.Now()
++	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
++	if meta := adapter.ContextFrom(ctx); meta != nil && meta.Outbound == "direct" {
++		atlas.Observe(destination.Fqdn, "dns", time.Since(lookupStart))
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+--- a/common/dialer/default_parallel_network.go
++++ b/common/dialer/default_parallel_network.go
+@@ -29,6 +29,15 @@
+ 	rank := len(destinationAddresses) > 1 && destination.Port == 443 && destination.Fqdn != "" && network == "tcp" && meta != nil && meta.Outbound == "direct"
+ 	if rank {
+ 		destinationAddresses = atlas.Order(destination.Fqdn, destinationAddresses, time.Now())
++		if atlas.CanRace(destinationAddresses) {
++			return atlas.Race(ctx, destination.Fqdn, destinationAddresses, func(c context.Context, ip netip.Addr) (net.Conn, error) {
++				dest := M.SocksaddrFrom(ip, destination.Port)
++				if p, ok := dialer.(ParallelInterfaceDialer); ok {
++					return p.DialParallelInterface(c, network, dest, strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
++				}
++				return dialer.DialContext(c, network, dest)
++			})
++		}
+ 	}
+ 	var errors []error
+ 	if parallelDialer, isParallel := dialer.(ParallelInterfaceDialer); isParallel {
+--- a/experimental/clashapi/server.go
++++ b/experimental/clashapi/server.go
+@@ -1,476 +1,478 @@
+-package clashapi
+-
+-import (
+-	"bytes"
+-	"context"
+-	"errors"
+-	"net"
+-	"net/http"
+-	"os"
+-	"runtime"
+-	"strings"
+-	"sync"
+-	"syscall"
+-	"time"
+-
+-	"github.com/sagernet/cors"
+-	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing-box/common/urltest"
+-	C "github.com/sagernet/sing-box/constant"
+-	"github.com/sagernet/sing-box/experimental"
+-	"github.com/sagernet/sing-box/experimental/clashapi/trafficontrol"
+-	"github.com/sagernet/sing-box/log"
+-	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing/common"
+-	E "github.com/sagernet/sing/common/exceptions"
+-	"github.com/sagernet/sing/common/json"
+-	N "github.com/sagernet/sing/common/network"
+-	"github.com/sagernet/sing/common/observable"
+-	"github.com/sagernet/sing/service"
+-	"github.com/sagernet/sing/service/filemanager"
+-	"github.com/sagernet/ws"
+-	"github.com/sagernet/ws/wsutil"
+-
+-	"github.com/go-chi/chi/v5"
+-	"github.com/go-chi/render"
+-)
+-
+-func init() {
+-	experimental.RegisterClashServerConstructor(NewServer)
+-}
+-
+-var _ adapter.ClashServer = (*Server)(nil)
+-
+-type Server struct {
+-	ctx            context.Context
+-	network        adapter.NetworkManager
+-	router         adapter.Router
+-	dnsRouter      adapter.DNSRouter
+-	outbound       adapter.OutboundManager
+-	endpoint       adapter.EndpointManager
+-	logger         log.Logger
+-	httpServer     *http.Server
+-	closed         chan struct{}
+-	closeOnce      sync.Once
+-	trafficManager *trafficontrol.Manager
+-	urlTestHistory adapter.URLTestHistoryStorage
+-	logDebug       bool
+-
+-	mode           string
+-	modeList       []string
+-	modeUpdateHook *observable.Subscriber[struct{}]
+-
+-	externalController       bool
+-	externalUI               string
+-	externalUIDownloadURL    string
+-	externalUIDownloadDetour string
+-}
+-
+-func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.ClashServer, error) {
+-	trafficManager := trafficontrol.NewManager()
+-	chiRouter := chi.NewRouter()
+-	s := &Server{
+-		ctx:       ctx,
+-		network:   service.FromContext[adapter.NetworkManager](ctx),
+-		router:    service.FromContext[adapter.Router](ctx),
+-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
+-		outbound:  service.FromContext[adapter.OutboundManager](ctx),
+-		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
+-		logger:    logFactory.NewLogger("clash-api"),
+-		httpServer: &http.Server{
+-			Addr:    options.ExternalController,
+-			Handler: chiRouter,
+-		},
+-		closed:                   make(chan struct{}),
+-		trafficManager:           trafficManager,
+-		logDebug:                 logFactory.Level() >= log.LevelDebug,
+-		modeList:                 options.ModeList,
+-		externalController:       options.ExternalController != "",
+-		externalUIDownloadURL:    options.ExternalUIDownloadURL,
+-		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
+-	}
+-	s.urlTestHistory = service.FromContext[adapter.URLTestHistoryStorage](ctx)
+-	if s.urlTestHistory == nil {
+-		s.urlTestHistory = urltest.NewHistoryStorage()
+-	}
+-	defaultMode := "Rule"
+-	if options.DefaultMode != "" {
+-		defaultMode = options.DefaultMode
+-	}
+-	if !common.Contains(s.modeList, defaultMode) {
+-		s.modeList = append([]string{defaultMode}, s.modeList...)
+-	}
+-	s.mode = defaultMode
+-	//goland:noinspection GoDeprecation
+-	//nolint:staticcheck
+-	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
+-		return nil, E.New("cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead.")
+-	}
+-	allowedOrigins := options.AccessControlAllowOrigin
+-	if len(allowedOrigins) == 0 {
+-		allowedOrigins = []string{"*"}
+-	}
+-	cors := cors.New(cors.Options{
+-		AllowedOrigins:      allowedOrigins,
+-		AllowedMethods:      []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
+-		AllowedHeaders:      []string{"Content-Type", "Authorization"},
+-		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
+-		MaxAge:              300,
+-	})
+-	chiRouter.Use(cors.Handler)
+-	chiRouter.Group(func(r chi.Router) {
+-		r.Use(authentication(options.Secret))
+-		r.Get("/", hello(options.ExternalUI != ""))
+-		r.Get("/logs", getLogs(s.ctx, logFactory))
+-		r.Get("/traffic", traffic(s.ctx, trafficManager))
+-		r.Get("/version", version)
+-		r.Mount("/configs", configRouter(s, logFactory))
+-		r.Mount("/proxies", proxyRouter(s, s.router))
+-		r.Mount("/rules", ruleRouter(s.router))
+-		r.Mount("/connections", connectionRouter(s.ctx, s.network, trafficManager))
+-		r.Mount("/providers/proxies", proxyProviderRouter())
+-		r.Mount("/providers/rules", ruleProviderRouter())
+-		r.Mount("/script", scriptRouter())
+-		r.Mount("/profile", profileRouter())
+-		r.Mount("/cache", cacheRouter(ctx))
+-		r.Mount("/dns", dnsRouter(s.dnsRouter))
+-
+-		s.setupMetaAPI(r)
+-	})
+-	if options.ExternalUI != "" {
+-		s.externalUI = filemanager.BasePath(ctx, os.ExpandEnv(options.ExternalUI))
+-		chiRouter.Group(func(r chi.Router) {
+-			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
+-			r.Handle("/ui/*", http.StripPrefix("/ui/", http.FileServer(Dir(s.externalUI))))
+-		})
+-	}
+-	return s, nil
+-}
+-
+-func (s *Server) Name() string {
+-	return "clash server"
+-}
+-
+-func (s *Server) Start(stage adapter.StartStage) error {
+-	switch stage {
+-	case adapter.StartStateStart:
+-		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+-		if cacheFile != nil {
+-			mode := cacheFile.LoadMode()
+-			if common.Any(s.modeList, func(it string) bool {
+-				return strings.EqualFold(it, mode)
+-			}) {
+-				s.mode = mode
+-			}
+-		}
+-	case adapter.StartStateStarted:
+-		if s.externalController {
+-			s.checkAndDownloadExternalUI()
+-			listener, err := s.listen()
+-			if err != nil {
+-				// The API carries no traffic: an address taken by another program, or not
+-				// yet on an interface at boot, must not stop the proxy (on a router, a failed
+-				// start is retried a few times and then the service is given up).
+-				s.logger.Error("external controller listen error, retrying in the background: ", err)
+-				go s.listenLater(listenRetryDelay)
+-				return nil
+-			}
+-			s.serve(listener)
+-		}
+-	}
+-
+-	return nil
+-}
+-
+-// listenRetryDelay is the first pause before the listen of the external controller is
+-// retried; the pause doubles up to listenRetryMaxDelay.
+-var (
+-	listenRetryDelay    = 5 * time.Second
+-	listenRetryMaxDelay = time.Minute
+-)
+-
+-func (s *Server) listen() (listener net.Listener, err error) {
+-	for range 3 {
+-		listener, err = net.Listen("tcp", s.httpServer.Addr)
+-		if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
+-			time.Sleep(100 * time.Millisecond)
+-			continue
+-		}
+-		break
+-	}
+-	return
+-}
+-
+-func (s *Server) listenLater(delay time.Duration) {
+-	for {
+-		select {
+-		case <-s.closed:
+-			return
+-		case <-time.After(delay):
+-		}
+-		listener, err := s.listen()
+-		if err == nil {
+-			s.serve(listener)
+-			return
+-		}
+-		s.logger.Debug("external controller listen error: ", err)
+-		delay = min(delay*2, listenRetryMaxDelay)
+-	}
+-}
+-
+-func (s *Server) serve(listener net.Listener) {
+-	s.logger.Info("restful api listening at ", listener.Addr())
+-	go func() {
+-		err := s.httpServer.Serve(listener)
+-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+-			s.logger.Error("external controller serve error: ", err)
+-		}
+-	}()
+-}
+-
+-func (s *Server) Close() error {
+-	s.closeOnce.Do(func() { close(s.closed) })
+-	return common.Close(
+-		common.PtrOrNil(s.httpServer),
+-		s.trafficManager,
+-		s.urlTestHistory,
+-	)
+-}
+-
+-func (s *Server) Mode() string {
+-	return s.mode
+-}
+-
+-func (s *Server) ModeList() []string {
+-	return s.modeList
+-}
+-
+-func (s *Server) SetModeUpdateHook(hook *observable.Subscriber[struct{}]) {
+-	s.modeUpdateHook = hook
+-}
+-
+-func (s *Server) SetMode(newMode string) {
+-	if !common.Contains(s.modeList, newMode) {
+-		newMode = common.Find(s.modeList, func(it string) bool {
+-			return strings.EqualFold(it, newMode)
+-		})
+-	}
+-	if !common.Contains(s.modeList, newMode) {
+-		return
+-	}
+-	if newMode == s.mode {
+-		return
+-	}
+-	s.mode = newMode
+-	if s.modeUpdateHook != nil {
+-		s.modeUpdateHook.Emit(struct{}{})
+-	}
+-	s.dnsRouter.ClearCache()
+-	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+-	if cacheFile != nil {
+-		err := cacheFile.StoreMode(newMode)
+-		if err != nil {
+-			s.logger.Error(E.Cause(err, "save mode"))
+-		}
+-	}
+-	s.logger.Info("updated mode: ", newMode)
+-}
+-
+-func (s *Server) HistoryStorage() adapter.URLTestHistoryStorage {
+-	return s.urlTestHistory
+-}
+-
+-func (s *Server) TrafficManager() *trafficontrol.Manager {
+-	return s.trafficManager
+-}
+-
+-func (s *Server) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+-	return trafficontrol.NewTCPTracker(conn, s.trafficManager, metadata, s.outbound, matchedRule, matchOutbound)
+-}
+-
+-func (s *Server) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+-	return trafficontrol.NewUDPTracker(conn, s.trafficManager, metadata, s.outbound, matchedRule, matchOutbound)
+-}
+-
+-func authentication(serverSecret string) func(next http.Handler) http.Handler {
+-	return func(next http.Handler) http.Handler {
+-		fn := func(w http.ResponseWriter, r *http.Request) {
+-			if serverSecret == "" {
+-				next.ServeHTTP(w, r)
+-				return
+-			}
+-
+-			// Browser websocket not support custom header
+-			if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
+-				token := r.URL.Query().Get("token")
+-				if token != serverSecret {
+-					render.Status(r, http.StatusUnauthorized)
+-					render.JSON(w, r, ErrUnauthorized)
+-					return
+-				}
+-				next.ServeHTTP(w, r)
+-				return
+-			}
+-
+-			header := r.Header.Get("Authorization")
+-			bearer, token, found := strings.Cut(header, " ")
+-
+-			hasInvalidHeader := bearer != "Bearer"
+-			hasInvalidSecret := !found || token != serverSecret
+-			if hasInvalidHeader || hasInvalidSecret {
+-				render.Status(r, http.StatusUnauthorized)
+-				render.JSON(w, r, ErrUnauthorized)
+-				return
+-			}
+-			next.ServeHTTP(w, r)
+-		}
+-		return http.HandlerFunc(fn)
+-	}
+-}
+-
+-func hello(redirect bool) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		contentType := r.Header.Get("Content-Type")
+-		if !redirect || contentType == "application/json" {
+-			render.JSON(w, r, render.M{"hello": "clash"})
+-		} else {
+-			http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+-		}
+-	}
+-}
+-
+-type Traffic struct {
+-	Up   int64 `json:"up"`
+-	Down int64 `json:"down"`
+-}
+-
+-func traffic(ctx context.Context, trafficManager *trafficontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		var conn net.Conn
+-		if r.Header.Get("Upgrade") == "websocket" {
+-			var err error
+-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+-			if err != nil {
+-				return
+-			}
+-			defer conn.Close()
+-		}
+-
+-		if conn == nil {
+-			w.Header().Set("Content-Type", "application/json")
+-			render.Status(r, http.StatusOK)
+-		}
+-
+-		tick := time.NewTicker(time.Second)
+-		defer tick.Stop()
+-		buf := &bytes.Buffer{}
+-		uploadTotal, downloadTotal := trafficManager.Total()
+-		for {
+-			select {
+-			case <-ctx.Done():
+-				return
+-			case <-tick.C:
+-			}
+-			buf.Reset()
+-			uploadTotalNew, downloadTotalNew := trafficManager.Total()
+-			err := json.NewEncoder(buf).Encode(Traffic{
+-				Up:   uploadTotalNew - uploadTotal,
+-				Down: downloadTotalNew - downloadTotal,
+-			})
+-			if err != nil {
+-				break
+-			}
+-			if conn == nil {
+-				_, err = w.Write(buf.Bytes())
+-				w.(http.Flusher).Flush()
+-			} else {
+-				err = wsutil.WriteServerText(conn, buf.Bytes())
+-			}
+-			if err != nil {
+-				break
+-			}
+-
+-			uploadTotal = uploadTotalNew
+-			downloadTotal = downloadTotalNew
+-		}
+-	}
+-}
+-
+-type Log struct {
+-	Type    string `json:"type"`
+-	Payload string `json:"payload"`
+-}
+-
+-func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.ResponseWriter, r *http.Request) {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		levelText := r.URL.Query().Get("level")
+-		if levelText == "" {
+-			levelText = "info"
+-		}
+-
+-		level, ok := log.ParseLevel(levelText)
+-		if ok != nil {
+-			render.Status(r, http.StatusBadRequest)
+-			render.JSON(w, r, ErrBadRequest)
+-			return
+-		}
+-
+-		subscription, done, err := logFactory.Subscribe()
+-		if err != nil {
+-			render.Status(r, http.StatusNoContent)
+-			return
+-		}
+-		defer logFactory.UnSubscribe(subscription)
+-
+-		var conn net.Conn
+-		if r.Header.Get("Upgrade") == "websocket" {
+-			conn, _, _, err = ws.UpgradeHTTP(r, w)
+-			if err != nil {
+-				return
+-			}
+-			defer conn.Close()
+-		}
+-
+-		if conn == nil {
+-			w.Header().Set("Content-Type", "application/json")
+-			render.Status(r, http.StatusOK)
+-		}
+-
+-		buf := &bytes.Buffer{}
+-		var logEntry log.Entry
+-		for {
+-			select {
+-			case <-ctx.Done():
+-				return
+-			case <-done:
+-				return
+-			case logEntry = <-subscription:
+-			}
+-			if logEntry.Level > level {
+-				continue
+-			}
+-			buf.Reset()
+-			err = json.NewEncoder(buf).Encode(Log{
+-				Type:    log.FormatLevel(logEntry.Level),
+-				Payload: logEntry.Message,
+-			})
+-			if err != nil {
+-				break
+-			}
+-			if conn == nil {
+-				_, err = w.Write(buf.Bytes())
+-				w.(http.Flusher).Flush()
+-			} else {
+-				err = wsutil.WriteServerText(conn, buf.Bytes())
+-			}
+-
+-			if err != nil {
+-				break
+-			}
+-		}
+-	}
+-}
+-
+-func version(w http.ResponseWriter, r *http.Request) {
+-	render.JSON(w, r, render.M{"version": "sing-box " + C.Version, "premium": true, "meta": true})
+-}
++package clashapi
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"github.com/sagernet/sing-box/common/atlas"
++	"net"
++	"net/http"
++	"os"
++	"runtime"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/sagernet/cors"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/urltest"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental"
++	"github.com/sagernet/sing-box/experimental/clashapi/trafficontrol"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/json"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/observable"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/sing/service/filemanager"
++	"github.com/sagernet/ws"
++	"github.com/sagernet/ws/wsutil"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/go-chi/render"
++)
++
++func init() {
++	experimental.RegisterClashServerConstructor(NewServer)
++}
++
++var _ adapter.ClashServer = (*Server)(nil)
++
++type Server struct {
++	ctx            context.Context
++	network        adapter.NetworkManager
++	router         adapter.Router
++	dnsRouter      adapter.DNSRouter
++	outbound       adapter.OutboundManager
++	endpoint       adapter.EndpointManager
++	logger         log.Logger
++	httpServer     *http.Server
++	closed         chan struct{}
++	closeOnce      sync.Once
++	trafficManager *trafficontrol.Manager
++	urlTestHistory adapter.URLTestHistoryStorage
++	logDebug       bool
++
++	mode           string
++	modeList       []string
++	modeUpdateHook *observable.Subscriber[struct{}]
++
++	externalController       bool
++	externalUI               string
++	externalUIDownloadURL    string
++	externalUIDownloadDetour string
++}
++
++func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.ClashServer, error) {
++	trafficManager := trafficontrol.NewManager()
++	chiRouter := chi.NewRouter()
++	s := &Server{
++		ctx:       ctx,
++		network:   service.FromContext[adapter.NetworkManager](ctx),
++		router:    service.FromContext[adapter.Router](ctx),
++		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
++		outbound:  service.FromContext[adapter.OutboundManager](ctx),
++		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
++		logger:    logFactory.NewLogger("clash-api"),
++		httpServer: &http.Server{
++			Addr:    options.ExternalController,
++			Handler: chiRouter,
++		},
++		closed:                   make(chan struct{}),
++		trafficManager:           trafficManager,
++		logDebug:                 logFactory.Level() >= log.LevelDebug,
++		modeList:                 options.ModeList,
++		externalController:       options.ExternalController != "",
++		externalUIDownloadURL:    options.ExternalUIDownloadURL,
++		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
++	}
++	s.urlTestHistory = service.FromContext[adapter.URLTestHistoryStorage](ctx)
++	if s.urlTestHistory == nil {
++		s.urlTestHistory = urltest.NewHistoryStorage()
++	}
++	defaultMode := "Rule"
++	if options.DefaultMode != "" {
++		defaultMode = options.DefaultMode
++	}
++	if !common.Contains(s.modeList, defaultMode) {
++		s.modeList = append([]string{defaultMode}, s.modeList...)
++	}
++	s.mode = defaultMode
++	//goland:noinspection GoDeprecation
++	//nolint:staticcheck
++	if options.StoreMode || options.StoreSelected || options.StoreFakeIP || options.CacheFile != "" || options.CacheID != "" {
++		return nil, E.New("cache_file and related fields in Clash API is deprecated in sing-box 1.8.0, use experimental.cache_file instead.")
++	}
++	allowedOrigins := options.AccessControlAllowOrigin
++	if len(allowedOrigins) == 0 {
++		allowedOrigins = []string{"*"}
++	}
++	cors := cors.New(cors.Options{
++		AllowedOrigins:      allowedOrigins,
++		AllowedMethods:      []string{"GET", "POST", "PUT", "PATCH", "DELETE"},
++		AllowedHeaders:      []string{"Content-Type", "Authorization"},
++		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
++		MaxAge:              300,
++	})
++	chiRouter.Use(cors.Handler)
++	chiRouter.Group(func(r chi.Router) {
++		r.Use(authentication(options.Secret))
++		r.Get("/", hello(options.ExternalUI != ""))
++		r.Get("/logs", getLogs(s.ctx, logFactory))
++		r.Get("/traffic", traffic(s.ctx, trafficManager))
++		r.Get("/version", version)
++		r.Get("/atlas-slow", func(w http.ResponseWriter, r *http.Request) { render.JSON(w, r, render.M{"items": atlas.Recent()}) })
++		r.Mount("/configs", configRouter(s, logFactory))
++		r.Mount("/proxies", proxyRouter(s, s.router))
++		r.Mount("/rules", ruleRouter(s.router))
++		r.Mount("/connections", connectionRouter(s.ctx, s.network, trafficManager))
++		r.Mount("/providers/proxies", proxyProviderRouter())
++		r.Mount("/providers/rules", ruleProviderRouter())
++		r.Mount("/script", scriptRouter())
++		r.Mount("/profile", profileRouter())
++		r.Mount("/cache", cacheRouter(ctx))
++		r.Mount("/dns", dnsRouter(s.dnsRouter))
++
++		s.setupMetaAPI(r)
++	})
++	if options.ExternalUI != "" {
++		s.externalUI = filemanager.BasePath(ctx, os.ExpandEnv(options.ExternalUI))
++		chiRouter.Group(func(r chi.Router) {
++			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
++			r.Handle("/ui/*", http.StripPrefix("/ui/", http.FileServer(Dir(s.externalUI))))
++		})
++	}
++	return s, nil
++}
++
++func (s *Server) Name() string {
++	return "clash server"
++}
++
++func (s *Server) Start(stage adapter.StartStage) error {
++	switch stage {
++	case adapter.StartStateStart:
++		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
++		if cacheFile != nil {
++			mode := cacheFile.LoadMode()
++			if common.Any(s.modeList, func(it string) bool {
++				return strings.EqualFold(it, mode)
++			}) {
++				s.mode = mode
++			}
++		}
++	case adapter.StartStateStarted:
++		if s.externalController {
++			s.checkAndDownloadExternalUI()
++			listener, err := s.listen()
++			if err != nil {
++				// The API carries no traffic: an address taken by another program, or not
++				// yet on an interface at boot, must not stop the proxy (on a router, a failed
++				// start is retried a few times and then the service is given up).
++				s.logger.Error("external controller listen error, retrying in the background: ", err)
++				go s.listenLater(listenRetryDelay)
++				return nil
++			}
++			s.serve(listener)
++		}
++	}
++
++	return nil
++}
++
++// listenRetryDelay is the first pause before the listen of the external controller is
++// retried; the pause doubles up to listenRetryMaxDelay.
++var (
++	listenRetryDelay    = 5 * time.Second
++	listenRetryMaxDelay = time.Minute
++)
++
++func (s *Server) listen() (listener net.Listener, err error) {
++	for range 3 {
++		listener, err = net.Listen("tcp", s.httpServer.Addr)
++		if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
++			time.Sleep(100 * time.Millisecond)
++			continue
++		}
++		break
++	}
++	return
++}
++
++func (s *Server) listenLater(delay time.Duration) {
++	for {
++		select {
++		case <-s.closed:
++			return
++		case <-time.After(delay):
++		}
++		listener, err := s.listen()
++		if err == nil {
++			s.serve(listener)
++			return
++		}
++		s.logger.Debug("external controller listen error: ", err)
++		delay = min(delay*2, listenRetryMaxDelay)
++	}
++}
++
++func (s *Server) serve(listener net.Listener) {
++	s.logger.Info("restful api listening at ", listener.Addr())
++	go func() {
++		err := s.httpServer.Serve(listener)
++		if err != nil && !errors.Is(err, http.ErrServerClosed) {
++			s.logger.Error("external controller serve error: ", err)
++		}
++	}()
++}
++
++func (s *Server) Close() error {
++	s.closeOnce.Do(func() { close(s.closed) })
++	return common.Close(
++		common.PtrOrNil(s.httpServer),
++		s.trafficManager,
++		s.urlTestHistory,
++	)
++}
++
++func (s *Server) Mode() string {
++	return s.mode
++}
++
++func (s *Server) ModeList() []string {
++	return s.modeList
++}
++
++func (s *Server) SetModeUpdateHook(hook *observable.Subscriber[struct{}]) {
++	s.modeUpdateHook = hook
++}
++
++func (s *Server) SetMode(newMode string) {
++	if !common.Contains(s.modeList, newMode) {
++		newMode = common.Find(s.modeList, func(it string) bool {
++			return strings.EqualFold(it, newMode)
++		})
++	}
++	if !common.Contains(s.modeList, newMode) {
++		return
++	}
++	if newMode == s.mode {
++		return
++	}
++	s.mode = newMode
++	if s.modeUpdateHook != nil {
++		s.modeUpdateHook.Emit(struct{}{})
++	}
++	s.dnsRouter.ClearCache()
++	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
++	if cacheFile != nil {
++		err := cacheFile.StoreMode(newMode)
++		if err != nil {
++			s.logger.Error(E.Cause(err, "save mode"))
++		}
++	}
++	s.logger.Info("updated mode: ", newMode)
++}
++
++func (s *Server) HistoryStorage() adapter.URLTestHistoryStorage {
++	return s.urlTestHistory
++}
++
++func (s *Server) TrafficManager() *trafficontrol.Manager {
++	return s.trafficManager
++}
++
++func (s *Server) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
++	return trafficontrol.NewTCPTracker(conn, s.trafficManager, metadata, s.outbound, matchedRule, matchOutbound)
++}
++
++func (s *Server) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
++	return trafficontrol.NewUDPTracker(conn, s.trafficManager, metadata, s.outbound, matchedRule, matchOutbound)
++}
++
++func authentication(serverSecret string) func(next http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		fn := func(w http.ResponseWriter, r *http.Request) {
++			if serverSecret == "" {
++				next.ServeHTTP(w, r)
++				return
++			}
++
++			// Browser websocket not support custom header
++			if r.Header.Get("Upgrade") == "websocket" && r.URL.Query().Get("token") != "" {
++				token := r.URL.Query().Get("token")
++				if token != serverSecret {
++					render.Status(r, http.StatusUnauthorized)
++					render.JSON(w, r, ErrUnauthorized)
++					return
++				}
++				next.ServeHTTP(w, r)
++				return
++			}
++
++			header := r.Header.Get("Authorization")
++			bearer, token, found := strings.Cut(header, " ")
++
++			hasInvalidHeader := bearer != "Bearer"
++			hasInvalidSecret := !found || token != serverSecret
++			if hasInvalidHeader || hasInvalidSecret {
++				render.Status(r, http.StatusUnauthorized)
++				render.JSON(w, r, ErrUnauthorized)
++				return
++			}
++			next.ServeHTTP(w, r)
++		}
++		return http.HandlerFunc(fn)
++	}
++}
++
++func hello(redirect bool) func(w http.ResponseWriter, r *http.Request) {
++	return func(w http.ResponseWriter, r *http.Request) {
++		contentType := r.Header.Get("Content-Type")
++		if !redirect || contentType == "application/json" {
++			render.JSON(w, r, render.M{"hello": "clash"})
++		} else {
++			http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
++		}
++	}
++}
++
++type Traffic struct {
++	Up   int64 `json:"up"`
++	Down int64 `json:"down"`
++}
++
++func traffic(ctx context.Context, trafficManager *trafficontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
++	return func(w http.ResponseWriter, r *http.Request) {
++		var conn net.Conn
++		if r.Header.Get("Upgrade") == "websocket" {
++			var err error
++			conn, _, _, err = ws.UpgradeHTTP(r, w)
++			if err != nil {
++				return
++			}
++			defer conn.Close()
++		}
++
++		if conn == nil {
++			w.Header().Set("Content-Type", "application/json")
++			render.Status(r, http.StatusOK)
++		}
++
++		tick := time.NewTicker(time.Second)
++		defer tick.Stop()
++		buf := &bytes.Buffer{}
++		uploadTotal, downloadTotal := trafficManager.Total()
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-tick.C:
++			}
++			buf.Reset()
++			uploadTotalNew, downloadTotalNew := trafficManager.Total()
++			err := json.NewEncoder(buf).Encode(Traffic{
++				Up:   uploadTotalNew - uploadTotal,
++				Down: downloadTotalNew - downloadTotal,
++			})
++			if err != nil {
++				break
++			}
++			if conn == nil {
++				_, err = w.Write(buf.Bytes())
++				w.(http.Flusher).Flush()
++			} else {
++				err = wsutil.WriteServerText(conn, buf.Bytes())
++			}
++			if err != nil {
++				break
++			}
++
++			uploadTotal = uploadTotalNew
++			downloadTotal = downloadTotalNew
++		}
++	}
++}
++
++type Log struct {
++	Type    string `json:"type"`
++	Payload string `json:"payload"`
++}
++
++func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.ResponseWriter, r *http.Request) {
++	return func(w http.ResponseWriter, r *http.Request) {
++		levelText := r.URL.Query().Get("level")
++		if levelText == "" {
++			levelText = "info"
++		}
++
++		level, ok := log.ParseLevel(levelText)
++		if ok != nil {
++			render.Status(r, http.StatusBadRequest)
++			render.JSON(w, r, ErrBadRequest)
++			return
++		}
++
++		subscription, done, err := logFactory.Subscribe()
++		if err != nil {
++			render.Status(r, http.StatusNoContent)
++			return
++		}
++		defer logFactory.UnSubscribe(subscription)
++
++		var conn net.Conn
++		if r.Header.Get("Upgrade") == "websocket" {
++			conn, _, _, err = ws.UpgradeHTTP(r, w)
++			if err != nil {
++				return
++			}
++			defer conn.Close()
++		}
++
++		if conn == nil {
++			w.Header().Set("Content-Type", "application/json")
++			render.Status(r, http.StatusOK)
++		}
++
++		buf := &bytes.Buffer{}
++		var logEntry log.Entry
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-done:
++				return
++			case logEntry = <-subscription:
++			}
++			if logEntry.Level > level {
++				continue
++			}
++			buf.Reset()
++			err = json.NewEncoder(buf).Encode(Log{
++				Type:    log.FormatLevel(logEntry.Level),
++				Payload: logEntry.Message,
++			})
++			if err != nil {
++				break
++			}
++			if conn == nil {
++				_, err = w.Write(buf.Bytes())
++				w.(http.Flusher).Flush()
++			} else {
++				err = wsutil.WriteServerText(conn, buf.Bytes())
++			}
++
++			if err != nil {
++				break
++			}
++		}
++	}
++}
++
++func version(w http.ResponseWriter, r *http.Request) {
++	render.JSON(w, r, render.M{"version": "sing-box " + C.Version, "premium": true, "meta": true})
++}
+--- a/experimental/clashapi/trafficontrol/tracker.go
++++ b/experimental/clashapi/trafficontrol/tracker.go
+@@ -153,12 +153,21 @@
+ 	monitor := atlas.Auto && outbound == "direct" && metadata.Destination.Port == 443 && host != ""
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
++	began := time.Now()
+ 	tracker := &TCPConn{
+ 		ExtendedConn: bufio.NewCounterConn(conn, []N.CountFunc{func(n int64) {
+ 			upload.Add(n)
+ 			manager.PushUploaded(n)
+ 		}}, []N.CountFunc{func(n int64) {
+-			if total := download.Add(n); monitor && total >= 1024 && total-n < 1024 {
++			total := download.Add(n)
++			if total == n && metadata.Destination.Port == 443 && upload.Load() > 0 {
++				stage := "first"
++				if outbound != "direct" {
++					stage = "proxy"
++				}
++				atlas.Observe(host, stage, time.Since(began))
++			}
++			if monitor && total >= 1024 && total-n < 1024 {
+ 				atlas.Signal(host, "tcp", time.Now())
+ 			}
+ 			manager.PushDownloaded(n)
+--- a/dns/transport/https.go
++++ b/dns/transport/https.go
+@@ -1,241 +1,261 @@
+-package transport
+-
+-import (
+-	"bytes"
+-	"context"
+-	"errors"
+-	"io"
+-	"net"
+-	"net/http"
+-	"net/url"
+-	"strconv"
+-	"sync"
+-	"sync/atomic"
+-	"time"
+-
+-	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing-box/common/dialer"
+-	"github.com/sagernet/sing-box/common/tls"
+-	C "github.com/sagernet/sing-box/constant"
+-	"github.com/sagernet/sing-box/dns"
+-	"github.com/sagernet/sing-box/log"
+-	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing/common"
+-	"github.com/sagernet/sing/common/buf"
+-	E "github.com/sagernet/sing/common/exceptions"
+-	"github.com/sagernet/sing/common/logger"
+-	M "github.com/sagernet/sing/common/metadata"
+-	N "github.com/sagernet/sing/common/network"
+-	sHTTP "github.com/sagernet/sing/protocol/http"
+-
+-	mDNS "github.com/miekg/dns"
+-	"golang.org/x/net/http2"
+-)
+-
+-const MimeType = "application/dns-message"
+-
+-var _ adapter.DNSTransport = (*HTTPSTransport)(nil)
+-
+-func RegisterHTTPS(registry *dns.TransportRegistry) {
+-	dns.RegisterTransport[option.RemoteHTTPSDNSServerOptions](registry, C.DNSTypeHTTPS, NewHTTPS)
+-}
+-
+-type HTTPSTransport struct {
+-	dns.TransportAdapter
+-	logger           logger.ContextLogger
+-	dialer           N.Dialer
+-	destination      *url.URL
+-	headers          http.Header
+-	transportAccess  sync.Mutex
+-	transport        *HTTPSTransportWrapper
+-	transportResetAt time.Time
+-	answeredStartAt  atomic.Int64 // unix nanoseconds: the latest start among the answered exchanges
+-}
+-
+-func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
+-	transportDialer, err := dns.NewRemoteDialer(ctx, options.RemoteDNSServerOptions)
+-	if err != nil {
+-		return nil, err
+-	}
+-	tlsOptions := common.PtrValueOrDefault(options.TLS)
+-	tlsOptions.Enabled = true
+-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if len(tlsConfig.NextProtos()) == 0 {
+-		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
+-	}
+-	headers := options.Headers.Build()
+-	host := headers.Get("Host")
+-	if host != "" {
+-		headers.Del("Host")
+-	} else {
+-		if tlsConfig.ServerName() != "" {
+-			host = tlsConfig.ServerName()
+-		} else {
+-			host = options.Server
+-		}
+-	}
+-	destinationURL := url.URL{
+-		Scheme: "https",
+-		Host:   host,
+-	}
+-	if destinationURL.Host == "" {
+-		destinationURL.Host = options.Server
+-	}
+-	if options.ServerPort != 0 && options.ServerPort != 443 {
+-		destinationURL.Host = net.JoinHostPort(destinationURL.Host, strconv.Itoa(int(options.ServerPort)))
+-	}
+-	path := options.Path
+-	if path == "" {
+-		path = "/dns-query"
+-	}
+-	err = sHTTP.URLSetPath(&destinationURL, path)
+-	if err != nil {
+-		return nil, err
+-	}
+-	serverAddr := options.DNSServerAddressOptions.Build()
+-	if serverAddr.Port == 0 {
+-		serverAddr.Port = 443
+-	}
+-	if !serverAddr.IsValid() {
+-		return nil, E.New("invalid server address: ", serverAddr)
+-	}
+-	return NewHTTPSRaw(
+-		dns.NewTransportAdapterWithRemoteOptions(C.DNSTypeHTTPS, tag, options.RemoteDNSServerOptions),
+-		logger,
+-		transportDialer,
+-		&destinationURL,
+-		headers,
+-		serverAddr,
+-		tlsConfig,
+-	), nil
+-}
+-
+-func NewHTTPSRaw(
+-	adapter dns.TransportAdapter,
+-	logger log.ContextLogger,
+-	dialer N.Dialer,
+-	destination *url.URL,
+-	headers http.Header,
+-	serverAddr M.Socksaddr,
+-	tlsConfig tls.Config,
+-) *HTTPSTransport {
+-	if tlsConfig != nil {
+-		dialer = tls.NewDialer(dialer, tlsConfig)
+-	}
+-	return &HTTPSTransport{
+-		TransportAdapter: adapter,
+-		logger:           logger,
+-		dialer:           dialer,
+-		destination:      destination,
+-		headers:          headers,
+-		transport:        NewHTTPSTransportWrapper(dialer, serverAddr, destination),
+-	}
+-}
+-
+-func (t *HTTPSTransport) Start(stage adapter.StartStage) error {
+-	if stage != adapter.StartStateStart {
+-		return nil
+-	}
+-	return dialer.InitializeDetour(t.dialer)
+-}
+-
+-func (t *HTTPSTransport) Close() error {
+-	t.transportAccess.Lock()
+-	defer t.transportAccess.Unlock()
+-	t.transport.CloseIdleConnections()
+-	t.transport = t.transport.Clone()
+-	return nil
+-}
+-
+-func (t *HTTPSTransport) Reset() {
+-	t.transportAccess.Lock()
+-	defer t.transportAccess.Unlock()
+-	t.transport.CloseIdleConnections()
+-	t.transport = t.transport.Clone()
+-}
+-
+-func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+-	startAt := time.Now()
+-	response, err := t.exchange(ctx, message)
+-	if err != nil {
+-		if errors.Is(err, context.DeadlineExceeded) {
+-			// A query that began after this one was answered: the connection is alive
+-			// and the timeout is about this query alone (a slow upstream for one name).
+-			// A reset would open a new connection and leave the old one open.
+-			if t.answeredStartAt.Load() > startAt.UnixNano() {
+-				return nil, err
+-			}
+-			t.transportAccess.Lock()
+-			defer t.transportAccess.Unlock()
+-			if t.transportResetAt.After(startAt) {
+-				return nil, err
+-			}
+-			t.transport.CloseIdleConnections()
+-			t.transport = t.transport.Clone()
+-			t.transportResetAt = time.Now()
+-		}
+-		return nil, err
+-	}
+-	for started := startAt.UnixNano(); ; {
+-		latest := t.answeredStartAt.Load()
+-		if started <= latest || t.answeredStartAt.CompareAndSwap(latest, started) {
+-			break
+-		}
+-	}
+-	return response, nil
+-}
+-
+-func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+-	exMessage := *message
+-	exMessage.Id = 0
+-	exMessage.Compress = true
+-	requestBuffer := buf.NewSize(1 + message.Len())
+-	rawMessage, err := exMessage.PackBuffer(requestBuffer.FreeBytes())
+-	if err != nil {
+-		requestBuffer.Release()
+-		return nil, err
+-	}
+-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
+-	if err != nil {
+-		requestBuffer.Release()
+-		return nil, err
+-	}
+-	request.Header = t.headers.Clone()
+-	request.Header.Set("Content-Type", MimeType)
+-	request.Header.Set("Accept", MimeType)
+-	t.transportAccess.Lock()
+-	currentTransport := t.transport
+-	t.transportAccess.Unlock()
+-	response, err := currentTransport.RoundTrip(request)
+-	requestBuffer.Release()
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer response.Body.Close()
+-	if response.StatusCode != http.StatusOK {
+-		return nil, E.New("unexpected status: ", response.Status)
+-	}
+-	var responseMessage mDNS.Msg
+-	if response.ContentLength > 0 {
+-		responseBuffer := buf.NewSize(int(response.ContentLength))
+-		defer responseBuffer.Release()
+-		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(responseBuffer.Bytes())
+-	} else {
+-		rawMessage, err = io.ReadAll(response.Body)
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(rawMessage)
+-	}
+-	if err != nil {
+-		return nil, err
+-	}
+-	return &responseMessage, nil
+-}
++package transport
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"os"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/buf"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	sHTTP "github.com/sagernet/sing/protocol/http"
++
++	mDNS "github.com/miekg/dns"
++	"golang.org/x/net/http2"
++)
++
++const MimeType = "application/dns-message"
++
++var _ adapter.DNSTransport = (*HTTPSTransport)(nil)
++
++func RegisterHTTPS(registry *dns.TransportRegistry) {
++	dns.RegisterTransport[option.RemoteHTTPSDNSServerOptions](registry, C.DNSTypeHTTPS, NewHTTPS)
++}
++
++type HTTPSTransport struct {
++	dns.TransportAdapter
++	logger           logger.ContextLogger
++	dialer           N.Dialer
++	destination      *url.URL
++	headers          http.Header
++	transportAccess  sync.Mutex
++	transport        *HTTPSTransportWrapper
++	transportResetAt time.Time
++	answeredStartAt  atomic.Int64 // unix nanoseconds: the latest start among the answered exchanges
++}
++
++func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
++	main, err := newAtlasHTTPS(ctx, logger, tag, options)
++	if err != nil || (tag != "secure" && tag != "direct-doh") {
++		return main, err
++	}
++	alt, e := netip.ParseAddr(os.Getenv("ATLAS_DOH_ALT"))
++	if e != nil || !alt.IsGlobalUnicast() || alt.IsPrivate() || alt.String() == options.Server || options.TLS == nil || options.TLS.ServerName == "" || options.TLS.Insecure {
++		return main, nil
++	}
++	options.Server = alt.String()
++	second, e := newAtlasHTTPS(ctx, logger, tag, options)
++	if e != nil {
++		main.Close()
++		return nil, e
++	}
++	return &smartHTTPS{DNSTransport: main, other: second}, nil
++}
++
++func newAtlasHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
++	transportDialer, err := dns.NewRemoteDialer(ctx, options.RemoteDNSServerOptions)
++	if err != nil {
++		return nil, err
++	}
++	tlsOptions := common.PtrValueOrDefault(options.TLS)
++	tlsOptions.Enabled = true
++	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
++	if err != nil {
++		return nil, err
++	}
++	if len(tlsConfig.NextProtos()) == 0 {
++		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
++	}
++	headers := options.Headers.Build()
++	host := headers.Get("Host")
++	if host != "" {
++		headers.Del("Host")
++	} else {
++		if tlsConfig.ServerName() != "" {
++			host = tlsConfig.ServerName()
++		} else {
++			host = options.Server
++		}
++	}
++	destinationURL := url.URL{
++		Scheme: "https",
++		Host:   host,
++	}
++	if destinationURL.Host == "" {
++		destinationURL.Host = options.Server
++	}
++	if options.ServerPort != 0 && options.ServerPort != 443 {
++		destinationURL.Host = net.JoinHostPort(destinationURL.Host, strconv.Itoa(int(options.ServerPort)))
++	}
++	path := options.Path
++	if path == "" {
++		path = "/dns-query"
++	}
++	err = sHTTP.URLSetPath(&destinationURL, path)
++	if err != nil {
++		return nil, err
++	}
++	serverAddr := options.DNSServerAddressOptions.Build()
++	if serverAddr.Port == 0 {
++		serverAddr.Port = 443
++	}
++	if !serverAddr.IsValid() {
++		return nil, E.New("invalid server address: ", serverAddr)
++	}
++	return NewHTTPSRaw(
++		dns.NewTransportAdapterWithRemoteOptions(C.DNSTypeHTTPS, tag, options.RemoteDNSServerOptions),
++		logger,
++		transportDialer,
++		&destinationURL,
++		headers,
++		serverAddr,
++		tlsConfig,
++	), nil
++}
++
++func NewHTTPSRaw(
++	adapter dns.TransportAdapter,
++	logger log.ContextLogger,
++	dialer N.Dialer,
++	destination *url.URL,
++	headers http.Header,
++	serverAddr M.Socksaddr,
++	tlsConfig tls.Config,
++) *HTTPSTransport {
++	if tlsConfig != nil {
++		dialer = tls.NewDialer(dialer, tlsConfig)
++	}
++	return &HTTPSTransport{
++		TransportAdapter: adapter,
++		logger:           logger,
++		dialer:           dialer,
++		destination:      destination,
++		headers:          headers,
++		transport:        NewHTTPSTransportWrapper(dialer, serverAddr, destination),
++	}
++}
++
++func (t *HTTPSTransport) Start(stage adapter.StartStage) error {
++	if stage != adapter.StartStateStart {
++		return nil
++	}
++	return dialer.InitializeDetour(t.dialer)
++}
++
++func (t *HTTPSTransport) Close() error {
++	t.transportAccess.Lock()
++	defer t.transportAccess.Unlock()
++	t.transport.CloseIdleConnections()
++	t.transport = t.transport.Clone()
++	return nil
++}
++
++func (t *HTTPSTransport) Reset() {
++	t.transportAccess.Lock()
++	defer t.transportAccess.Unlock()
++	t.transport.CloseIdleConnections()
++	t.transport = t.transport.Clone()
++}
++
++func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	startAt := time.Now()
++	response, err := t.exchange(ctx, message)
++	if err != nil {
++		if errors.Is(err, context.DeadlineExceeded) {
++			// A query that began after this one was answered: the connection is alive
++			// and the timeout is about this query alone (a slow upstream for one name).
++			// A reset would open a new connection and leave the old one open.
++			if t.answeredStartAt.Load() > startAt.UnixNano() {
++				return nil, err
++			}
++			t.transportAccess.Lock()
++			defer t.transportAccess.Unlock()
++			if t.transportResetAt.After(startAt) {
++				return nil, err
++			}
++			t.transport.CloseIdleConnections()
++			t.transport = t.transport.Clone()
++			t.transportResetAt = time.Now()
++		}
++		return nil, err
++	}
++	for started := startAt.UnixNano(); ; {
++		latest := t.answeredStartAt.Load()
++		if started <= latest || t.answeredStartAt.CompareAndSwap(latest, started) {
++			break
++		}
++	}
++	return response, nil
++}
++
++func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	exMessage := *message
++	exMessage.Id = 0
++	exMessage.Compress = true
++	requestBuffer := buf.NewSize(1 + message.Len())
++	rawMessage, err := exMessage.PackBuffer(requestBuffer.FreeBytes())
++	if err != nil {
++		requestBuffer.Release()
++		return nil, err
++	}
++	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.destination.String(), bytes.NewReader(rawMessage))
++	if err != nil {
++		requestBuffer.Release()
++		return nil, err
++	}
++	request.Header = t.headers.Clone()
++	request.Header.Set("Content-Type", MimeType)
++	request.Header.Set("Accept", MimeType)
++	t.transportAccess.Lock()
++	currentTransport := t.transport
++	t.transportAccess.Unlock()
++	response, err := currentTransport.RoundTrip(request)
++	requestBuffer.Release()
++	if err != nil {
++		return nil, err
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		return nil, E.New("unexpected status: ", response.Status)
++	}
++	var responseMessage mDNS.Msg
++	if response.ContentLength > 0 {
++		responseBuffer := buf.NewSize(int(response.ContentLength))
++		defer responseBuffer.Release()
++		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
++		if err != nil {
++			return nil, err
++		}
++		err = responseMessage.Unpack(responseBuffer.Bytes())
++	} else {
++		rawMessage, err = io.ReadAll(response.Body)
++		if err != nil {
++			return nil, err
++		}
++		err = responseMessage.Unpack(rawMessage)
++	}
++	if err != nil {
++		return nil, err
++	}
++	return &responseMessage, nil
++}
+--- /dev/null
++++ b/dns/transport/smart.go
+@@ -0,0 +1,102 @@
++package transport
++
++import (
++	"context"
++	"errors"
++	d "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	"sync"
++	"time"
++)
++
++type smartHTTPS struct {
++	adapter.DNSTransport
++	other adapter.DNSTransport
++	mu    sync.Mutex
++	best  int
++	next  time.Time
++}
++
++func (s *smartHTTPS) Start(stage adapter.StartStage) error {
++	if err := s.DNSTransport.Start(stage); err != nil {
++		return err
++	}
++	return s.other.Start(stage)
++}
++func (s *smartHTTPS) Close() error { return errors.Join(s.DNSTransport.Close(), s.other.Close()) }
++func (s *smartHTTPS) Reset() {
++	s.DNSTransport.Reset()
++	s.other.Reset()
++	s.mu.Lock()
++	s.next = time.Time{}
++	s.mu.Unlock()
++}
++
++type resultDNS struct {
++	idx int
++	m   *d.Msg
++	e   error
++}
++
++var slots = make(chan struct{}, 8)
++
++func (s *smartHTTPS) Exchange(parent context.Context, q *d.Msg) (*d.Msg, error) {
++	transports := [2]adapter.DNSTransport{s.DNSTransport, s.other}
++	s.mu.Lock()
++	i := s.best
++	compare := time.Now().After(s.next)
++	if compare {
++		s.next = time.Now().Add(5 * time.Minute)
++	}
++	s.mu.Unlock()
++	select {
++	case slots <- struct{}{}:
++		defer func() { <-slots }()
++	default:
++		return transports[i].Exchange(parent, q)
++	}
++	ctx, cancel := context.WithCancel(parent)
++	defer cancel()
++	ch := make(chan resultDNS, 2)
++	start := func(k int) {
++		msg := q.Copy()
++		go func() { m, e := transports[k].Exchange(ctx, msg); ch <- resultDNS{k, m, e} }()
++	}
++	start(i)
++	delay := 350 * time.Millisecond
++	if compare {
++		delay = 0
++	}
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	second := false
++	var failed *resultDNS
++	for {
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-timer.C:
++			if !second {
++				start(1 - i)
++				second = true
++			}
++		case r := <-ch:
++			if r.e == nil && r.m != nil && !r.m.Truncated && (r.m.Rcode == d.RcodeSuccess || r.m.Rcode == d.RcodeNameError) {
++				if second {
++					s.mu.Lock()
++					s.best = r.idx
++					s.mu.Unlock()
++				}
++				return r.m, nil
++			}
++			if failed != nil {
++				return failed.m, failed.e
++			}
++			failed = &r
++			if !second {
++				start(1 - i)
++				second = true
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/dns/transport/smart_test.go
+@@ -0,0 +1,48 @@
++package transport
++
++import (
++	"context"
++	d "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type stubDoH struct {
++	adapter.DNSTransport
++	delay time.Duration
++	calls atomic.Int32
++	code  int
++}
++
++func (s *stubDoH) Exchange(ctx context.Context, q *d.Msg) (*d.Msg, error) {
++	s.calls.Add(1)
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-time.After(s.delay):
++		m := q.Copy()
++		m.Rcode = s.code
++		return m, nil
++	}
++}
++func TestSmartHTTPS(t *testing.T) {
++	a := &stubDoH{delay: time.Second}
++	b := &stubDoH{delay: 15 * time.Millisecond, code: d.RcodeNameError}
++	s := smartHTTPS{DNSTransport: a, other: b}
++	for i := 0; i < 2; i++ {
++		r, e := s.Exchange(context.Background(), new(d.Msg))
++		if e != nil || r.Rcode != d.RcodeNameError {
++			t.Fatal("negative response")
++		}
++	}
++	if a.calls.Load() != 1 || b.calls.Load() != 2 {
++		t.Fatal("selection")
++	}
++	bad := &stubDoH{code: d.RcodeServerFailure}
++	z := smartHTTPS{DNSTransport: bad, other: b, next: time.Now().Add(time.Hour)}
++	if r, e := z.Exchange(context.Background(), new(d.Msg)); e != nil || r.Rcode != d.RcodeNameError {
++		t.Fatal("fallback")
++	}
++}

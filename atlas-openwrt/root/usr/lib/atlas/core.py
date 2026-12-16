@@ -1074,7 +1074,7 @@ def defaults():
         'bootstrap_dns_sni': 'cloudflare-dns.com', 'bootstrap_dns_path': '/dns-query',
         'udp_over_tcp': False, 'udp_over_tcp_version': 2,
         'interface_monitoring': False, 'monitored_interfaces': [], 'interface_reload_delay_ms': 2000, 'default_interface': '', 'log_level': 'warn',
-        'dns_filter': 'cloudflare', 'fakeip': False, 'direct_fakeip_doh': False, 'dns_fallback_direct_doh': False, 'fakeip_ttl_seconds': 60, 'resolve_real_ip': False, 'browser_diagnostics': False, 'yacd_enabled': False, 'yacd_wan': False, 'yacd_listen': '127.0.0.1', 'blocked_domains': [], 'max_active_nodes': 2048,
+        'doh_alt': '', 'dns_filter': 'cloudflare', 'fakeip': False, 'direct_fakeip_doh': False, 'dns_fallback_direct_doh': False, 'fakeip_ttl_seconds': 60, 'resolve_real_ip': False, 'browser_diagnostics': False, 'yacd_enabled': False, 'yacd_wan': False, 'yacd_listen': '127.0.0.1', 'blocked_domains': [], 'max_active_nodes': 2048,
         'routing_excluded_ips': [], 'routed_source_ips': [], 'capture_interfaces': [], 'sections': [], 'auto_quic': False, 'warm_reserve': False, 'disable_quic': False, 'tcp_domains': [], 'tun_mtu': 0, 'exclude_ntp': False,
         'adaptive_proxy_enabled': False, 'adaptive_proxy_section': '', 'adaptive_domain_limit': 1000,
         'kill_switch': False,
@@ -1153,6 +1153,14 @@ def validate_settings(data):
             raise AtlasError('%s: допустимо %d–%d' % (key, minimum, maximum))
     if type(result['interrupt_connections']) is not bool:
         raise AtlasError('Некорректный флаг разрыва соединений')
+    if not isinstance(result['doh_alt'],str):raise AtlasError('Укажите IP второго сервера DoH')
+    result['doh_alt']=result['doh_alt'].strip()
+    if result['doh_alt']:
+        if result['dns_filter']=='custom' and result['custom_dns_type']!='https':raise AtlasError('Второй адрес требует DNS через HTTPS')
+        try:alt=ipaddress.ip_address(result['doh_alt'])
+        except ValueError:raise AtlasError('Нужен IP второго сервера DoH')
+        primary={'cloudflare':'1.1.1.1','adguard':'94.140.14.14'}.get(result['dns_filter'],result['custom_dns_server'])
+        if alt.version!=4 or not alt.is_global or alt.is_multicast or alt.is_reserved or str(alt)==primary:raise AtlasError('Укажите другой публичный IPv4 того же сервиса DoH')
     if result['dns_filter'] not in ('cloudflare', 'adguard', 'custom'):
         raise AtlasError('Неизвестный DNS-фильтр')
     if type(result['yacd_enabled']) is not bool or type(result['yacd_wan']) is not bool:

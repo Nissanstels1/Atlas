@@ -75,3 +75,12 @@ def recovery_step(prev,now,alive):
     if now-prev['at']<40:return prev,False
     count=prev.get('count',0)+1
     return {'at':now,'count':count},count>=3
+
+def lost_uplink(interfaces):
+    if not isinstance(interfaces,list):return False
+    down=False
+    for entry in interfaces:
+        if not isinstance(entry,dict):return False
+        if entry.get('interface')=='wan' and entry.get('up') is False:down=True
+        if entry.get('up') and any(isinstance(r,dict) and str(r.get('mask'))=='0' for r in entry.get('route',[])):return False
+    return down

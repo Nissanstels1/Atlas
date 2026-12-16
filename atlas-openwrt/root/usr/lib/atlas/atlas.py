@@ -360,12 +360,46 @@ def runtime_status(nodes, running):
                                'name': member['name'] if member else 'Заблокирован' if current == 'policy-block' else 'Выбор пока неизвестен'})
         result['groups'] = groups
         result['measurements'] = runtime_measurements(proxies, nodes)
+        add_ratings(result['measurements'])
+        result['wan_down']=wan_down()
         return result
     except (AtlasError, OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
         return {'available': False, 'message': 'Нет ответа от движка; выбранный узел неизвестен'}
     finally:
         connection.close()
 
+
+def add_ratings(measurements):
+    # Read the selector's bounded RAM history, without recording UI polls.
+    history={}
+    try:
+        path=RUN/'auto-history.json'
+        if path.is_file() and path.stat().st_size<=2097152:
+            saved=read_json(path,{})
+            if isinstance(saved,dict) and saved.get('generation')==hashlib.sha256(CONFIG.read_bytes()).hexdigest():
+                history=saved
+    except (OSError,ValueError):pass
+    from quality import score
+    for key,v in measurements.items():
+        if not v['ok']:continue
+        samples=history.get('samples',{}).get(key,[])
+        series=[x['delay'] for x in samples[-4:] if isinstance(x,dict) and x.get('time')!=v['checked_at'] and type(x.get('delay'))==int and 0<x['delay']<=60000]
+        series.append(v['latency_ms'])
+        misses=abs(history.get('misses',{}).get(key,0))
+        v['rating']=max(0,min(100,round(100-score(series,{},misses)/5)))
+        v['samples']=len(series)
+
+def wan_down():
+    # A missing route alone is insufficient on policy-routed or multi-WAN systems.
+    try:
+        if not Path('/sbin/ubus').exists() and not Path('/bin/ubus').exists():return False
+        for line in Path('/proc/net/route').read_text().splitlines()[1:]:
+            r=line.split()
+            if len(r)>7 and r[0] not in ('lo','atlas0') and r[1]==r[7]=='00000000' and int(r[3],16)&1:return False
+        reply=run(['ubus','call','network.interface','dump'],2)
+        if reply.returncode:return False
+        return network_policy.lost_uplink(json.loads(reply.stdout).get('interface',[]))
+    except (OSError,ValueError,TypeError,AttributeError,subprocess.TimeoutExpired):return False
 
 def runtime_measurements(proxies, nodes):
     """Expose only bounded measurements for known profiles, without API secrets."""
@@ -381,6 +415,15 @@ def runtime_measurements(proxies, nodes):
             measured[node['key']] = {'latency_ms': delay, 'checked_at': stamp[:64], 'ok': delay > 0}
     return measured
 
+
+def slow_sites():
+    try:
+        items=clash_request('GET','/atlas-slow',timeout=.5).get('items',[])
+        return sorted([dict(host=x['host'],stage=x['stage'],ms=x['ms'],at=x['at']) for x in items[:32]
+            if isinstance(x,dict) and isinstance(x.get('host'),str) and re.fullmatch(r'[a-zA-Z0-9._-]{1,253}',x['host'])
+            and x.get('stage') in ('dns','tcp','first','proxy') and type(x.get('ms'))==int and x['ms']>=650
+            and type(x.get('at'))==int and 0<=time.time()-x['at']<=180],key=lambda x:-x['at'])
+    except (AtlasError,OSError,ValueError,TypeError,KeyError,AttributeError,http.client.HTTPException):return []
 
 def runtime_monitor():
     """Return a bounded, sanitized Clash API snapshot to LuCI administrators only."""
@@ -432,7 +475,7 @@ def runtime_monitor():
                 rules.append({'type': text(item.get('type', ''), 64),
                               'payload': text(item.get('payload', ''), 128),
                               'outbound': text(base_tag(item.get('proxy', '')), 96)})
-        return {'ok': True, 'available': True, 'connections': connections, 'rules': rules,
+        return {'ok': True, 'available': True, 'connections': connections, 'rules': rules, 'slow':slow_sites(),
                 'memory': process_memory(), 'resources': resources,
                 'upload_total': payload.get('uploadTotal', 0) if type(payload.get('uploadTotal', 0)) is int else 0,
                 'download_total': payload.get('downloadTotal', 0) if type(payload.get('downloadTotal', 0)) is int else 0,
@@ -867,7 +910,7 @@ def recovering_members(tag,members,policy,live,active,checks):
 def try_reserve(current,groups,plans,active,url,stop,observed=None):
     # Confirm the failure first. Missing history and controller errors are
     # inconclusive, and must never alone trigger a switch.
-    if reserve_check(active,url) is not False:return True
+    if wan_down() or reserve_check(active,url) is not False or wan_down():return True
     from concurrent.futures import ThreadPoolExecutor
     pool=ThreadPoolExecutor(max_workers=2)
     try:
@@ -961,7 +1004,7 @@ def watch_favorite_failure(stop,signal=None):
             if cached is None or latest!=stamp:
                 cached=state();stamp=latest;plans={};refresh=0;retry={}
             settings=cached['settings']
-            if not custom_auto_policy(settings):
+            if not custom_auto_policy(settings) or wan_down():
                 if signal:signal.take()
                 continue
             now=time.monotonic()
@@ -1208,6 +1251,7 @@ def automatic_select(current):
     settings = current['settings']
     if not service_running():
         return {'changed': False, 'reason': 'service-stopped'}
+    if wan_down():return {'changed':False,'reason':'wan-down'}
     nodes = filter_nodes(all_nodes(current), settings)
     custom = custom_auto_policy(settings)
     try:
@@ -1288,6 +1332,7 @@ def automatic_select(current):
                 active_checks[check_key]=None
         results = []
         recovery_checks={}
+        if wan_down():return {'changed':False,'reason':'wan-down'}
         for tag, (members, native, policy) in ordered:
             previous = proxies.get(tag, {}).get('now')
             check_key=(previous,policy.get('urltest_url') or settings['urltest_url'])
@@ -1376,10 +1421,16 @@ def recover_dns_listener(settings):
     if not claim_recovery_attempt():return {'ok':False,'reason':'dns-restart-limit'}
     atomic(marker,{'at':now,'count':0})
     try:
+        proc=run(['/etc/init.d/dnsmasq','reload'],15)
+        time.sleep(1)
+        if network_policy.local_dns_alive():
+            atomic(marker,{'ready':True})
+            return {'ok':True,'reason':'dns-reloaded'}
         proc=run(['/etc/init.d/dnsmasq','restart'],20)
         time.sleep(1)
         ok=proc.returncode==0 and network_policy.local_dns_alive()
     except (OSError,subprocess.TimeoutExpired):ok=False
+    if ok:atomic(marker,{'ready':True})
     return {'ok':ok,'reason':'dns-restored' if ok else 'dns-unavailable'}
 
 
@@ -3781,7 +3832,7 @@ def supervise_engine():
                 os._exit(126)
             if os.getppid()!=parent_pid:
                 os._exit(126)
-        child=subprocess.Popen([BINARY,'run','-c',str(CONFIG)],stdin=subprocess.DEVNULL,preexec_fn=child_setup,env=dict(os.environ,ATLAS_AUTO_QUIC='1' if current['settings'].get('auto_quic') else '0'),
+        child=subprocess.Popen([BINARY,'run','-c',str(CONFIG)],stdin=subprocess.DEVNULL,preexec_fn=child_setup,env=dict(os.environ,ATLAS_DOH_ALT=current['settings'].get('doh_alt',''),ATLAS_AUTO_QUIC='1' if current['settings'].get('auto_quic') else '0'),
                                stderr=subprocess.PIPE)
         if child.stderr:
             if adaptive_worker:adaptive_worker.start()

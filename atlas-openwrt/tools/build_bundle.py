@@ -6,8 +6,8 @@ sha=lambda data:hashlib.sha256(data).hexdigest()
 def bundle(arch,kind):
     cpu='aarch64_generic' if arch=='aarch64' else arch
     manager='opkg' if kind=='ipk' else 'apk'
-    app='luci-app-atlas_0.33.0-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.33.0-r1.apk'
-    engine='atlas-engine_1.13.21-6_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r6'+('_'+cpu if arch=='aarch64' else '')+'.apk'
+    app='luci-app-atlas_0.34.0-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.34.0-r1.apk'
+    engine='atlas-engine_1.13.21-7_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r7'+('_'+cpu if arch=='aarch64' else '')+'.apk'
     data=io.BytesIO()
     with tarfile.open(fileobj=data,mode='w') as archive:
         for name in (app,engine):
@@ -35,14 +35,14 @@ if [ "${1:-}" != --rollback ] && [ -f /etc/atlas/state.json ]; then
 fi
 @INSTALL@
 rm -f /usr/lib/atlas/__pycache__/*.pyc
-rm -f /tmp/luci-indexcache
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.????????.json
 /etc/init.d/rpcd restart
 /usr/libexec/rpcd/atlas list > "$dir/methods.json"
 /usr/bin/python3 -c 'import json,sys; sys.exit(0 if "status" in json.load(open(sys.argv[1])) else 1)' "$dir/methods.json"
 i=0
 while [ "$i" -lt 30 ]; do
     if [ "$(ubus list atlas 2>/dev/null || true)" = atlas ]; then
-        echo 'Atlas 0.33.0 installed. Open LuCI and apply settings.'
+        echo 'Atlas 0.34.0 installed. Open LuCI and apply settings.'
         exit 0
     fi
     i=$((i+1))
@@ -54,7 +54,7 @@ exit 1
     install='case "${1:-}" in --rollback) set -- --force-downgrade ;; --managed) set -- ;; *) opkg update; set -- luci ;; esac\nopkg install "$@" "$dir"/@ENGINE@ "$dir"/@APP@' if kind=='ipk' else 'case "${1:-}" in --rollback|--managed) set -- --no-network ;; *) apk update; apk add luci; set -- ;; esac\napk add "$@" --allow-untrusted "$dir"/@ENGINE@ "$dir"/@APP@'
     head=head.replace('@INSTALL@',install).replace('@ENGINE@',engine).replace('@APP@',app).replace('@SHA@',sha(raw)).replace('@MANAGER@',manager).replace('@ARCH@',arch)
     head=head.replace('@LINE@',str(head.count('\n')+1))
-    path=dist/('Atlas-0.33.0-'+arch+'-'+manager+'.run')
+    path=dist/('Atlas-0.34.0-'+arch+'-'+manager+'.run')
     path.write_bytes(head.encode()+raw)
     return path
 
@@ -77,7 +77,7 @@ case "$platform" in
 esac
 pkg=$(mktemp /tmp/atlas-installer.XXXXXX)
 trap 'rm -f "$pkg"' EXIT HUP INT TERM
-wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.33.0-beta/Atlas-0.33.0-$platform.run"
+wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.34.0-beta/Atlas-0.34.0-$platform.run"
 [ "$(sha256sum "$pkg" | awk '{print $1}')" = "$hash" ] || { echo 'Installer checksum mismatch'; exit 1; }
 sh "$pkg"
 """
