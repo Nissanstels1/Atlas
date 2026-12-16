@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.34.0
+on:
+  push:
+    branches: [release-034-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified034
+          echo "7b7340d718bf05a77354cb4232aa57b7cd798081987c9ce3a28d921667f57770  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "e4d14c8b05483da7728c264413dd33731105a6b7235aab58f944f62159f4e391  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.34.0-beta verified034/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.34.0 beta" --notes "Фильтр по свежему пингу, рейтинг профилей, второй адрес DoH, диагностика задержек, параллельное подключение, защита при отключении WAN, восстановление DNS и исправление меню LuCI. Перед установкой сохраните настройки."
