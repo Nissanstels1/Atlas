@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.35.0
+on:
+  push:
+    branches: [release-035-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified035
+          echo "83d51e34b53584ae1bdcb90860f55ba8f216f52ef7ab0129147dba5fe641c6cf  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "7adfd9efac1c0f84f568ecc7e02efb7b6b6cf39c284de4086a8d945dd6e72e3d  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.35.0-beta verified035/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.35.0 beta" --notes "Приоритет избранных профилей, проверка скорости и загрузки YouTube, улучшения CDN и автообхода, анализ пересечений списков и очистка старых файлов интерфейса. Перед обновлением сохраните настройки."
