@@ -12,6 +12,7 @@ var api = {
     importSubscriptions: rpc.declare({ object: 'atlas', method: 'import_subscriptions', params: ['items'], expect: {} }),
     exportBackup: rpc.declare({ object: 'atlas', method: 'export_backup', expect: {} }),
     restoreBackup: rpc.declare({ object: 'atlas', method: 'restore_backup', params: ['content'], expect: {} }),
+    insights:rpc.declare({object:'atlas',method:'insights',params:['kind','key'],expect:{}}),
     diagnosticReport: rpc.declare({ object: 'atlas', method: 'diagnostic_report', expect: {} }),
     getProfiles: rpc.declare({ object: 'atlas', method: 'get_profiles', params: ['id'], expect: {} }),
     sectionDetails: rpc.declare({ object: 'atlas', method: 'section_details', params: ['id'], expect: {} }),
@@ -370,6 +371,110 @@ function atlasHelpBox(title,hint,control) {
 }
 
 
+function atlasVideoLink(input) {
+    var u;
+    try { u=new URL(String(input).trim()); } catch(e){return '';}
+    if(u.protocol!=='https:'||u.port||u.username||u.password)return '';
+    var id='';
+    if(u.hostname==='youtu.be')id=u.pathname.slice(1);
+    else if(['youtube.com','www.youtube.com','m.youtube.com','music.youtube.com'].indexOf(u.hostname)>=0){
+        if(u.pathname==='/watch')id=u.searchParams.get('v');
+        else id=(u.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]{11})\/?$/)||[])[1];
+    }
+    return /^[\w-]{11}$/.test(id||'')?'https://www.youtube.com/watch?v='+id:'';
+}
+function atlasVideoDialog(self) {
+    var url=node('input','at-input',[],{placeholder:'https://youtu.be/…',type:'url','aria-label':'Ссылка YouTube'});
+    var output=node('div','at-footnote',label('Откройте ролик и начните воспроизведение. На 30 секунд приостановите YouTube на других устройствах.'));
+    var first,ready=false,started=false,timer,closed=false;
+    function totals(){return result(api.insights('video',''));}
+    function fail(e){output.textContent=e.message||'Нет данных от движка';}
+    function sample(){
+        if(closed || !output.isConnected)return;
+        totals().then(function(last){
+            var elapsed=last.clock-first.clock;
+            if(elapsed<=0){output.textContent='Движок перезапущен. Начните заново.';return;}
+            var rows=[];
+            Object.keys(last.totals).forEach(function(key){
+                var count=last.totals[key]-(first.totals[key]||0);
+                if(count<=0)return;
+                var profile=self.data.nodes.find(function(n){return n.key===key;});
+                rows.push((profile?profile.name:key==='direct'?'Напрямую':'Другой профиль')+' · '+bytes(count)+' · '+(count*8/elapsed/1000000).toFixed(2)+' Мбит/с');
+            });
+            output.replaceChildren(node('strong','',label((elapsed>=30?'Готово':'Замер')+' · '+Math.round(elapsed)+' с')),node('div','',rows.length?rows.map(function(t){return node('p','',label(t));}):label('Видеотрафик через Atlas пока не обнаружен')));
+            if(!closed && elapsed<30)timer=setTimeout(sample,2000);
+        }).catch(fail);
+    }
+    var start=self.button('Открыть ролик и измерить',function(){
+        if(started || !ready)return;
+        var safe=atlasVideoLink(url.value);
+        if(!safe){output.textContent='Вставьте HTTPS-ссылку на ролик YouTube.';return;}
+        started=true;start.disabled=true;
+        var tab=window.open('about:blank','_blank');
+        if(!tab){output.textContent='Разрешите открытие новой вкладки для LuCI.';started=false;start.disabled=false;return;}
+        tab.opener=null;
+        return totals().then(function(v){
+            if(closed){tab.close();return;}
+            first=v;tab.location.replace(safe);output.textContent='Ожидаем видеотрафик…';timer=setTimeout(sample,2000);
+        }).catch(function(e){tab.close();fail(e);started=false;start.disabled=false;});
+    },'primary',true);
+    ui.showModal('Скорость YouTube',[url,output,node('p','at-footnote',label('Средняя загрузка с googlevideo.com по профилям всей сети, включая параллельные ролики и буферизацию. Маршрут остаётся прежним.')),node('div','at-actions',[start,self.button('Закрыть',function(){closed=true;clearTimeout(timer);ui.hideModal();},'ghost')])]);
+    totals().then(function(){ready=true;start.disabled=false;}).catch(fail);
+}
+function atlasRating(self,n,live) {
+    var q=live.detail||{},rows=[
+        'Автозамеры · '+(q.delays||[live.latency_ms]).join(', ')+' мс',
+        'Недавние пропуски · '+(q.misses||0),
+        q.mbps?'Наблюдаемая скорость · '+q.mbps+' Мбит/с':'Скорость пока неизвестна',
+        q.youtube?'Видеотрафик YouTube · '+q.youtube+' Мбит/с':'',
+        q.stall?'Зафиксировано зависание на нескольких сайтах':'',
+        live.samples<2?'Предварительная оценка по одному замеру':''
+    ].filter(Boolean);
+    ui.showModal('Качество · '+live.rating+'/100',[node('strong','',label(n.name)),node('div','',rows.map(function(x){return node('p','at-footnote',label(x));})),node('p','at-footnote',label('Оценку снижают высокая задержка, её разброс, ошибки и недостаток замеров. Успешная передача данных повышает оценку.')),self.button('Закрыть',function(){ui.hideModal();},'ghost')]);
+}
+function atlasSpeed(self,n){
+    var info=node('p','at-footnote',label('До 4 МиБ с speed.cloudflare.com через этот профиль. Измеряется средняя скорость вместе с подключением. Маршруты не изменятся.'));
+    var start=self.button('Измерить',function(){
+        start.disabled=true;info.textContent='Проверяем…';
+        return result(api.insights('speed',n.key)).then(function(v){
+            self.speeds=self.speeds||{};self.speeds[n.key]={rate:v.mbps,at:Date.now()};
+            info.textContent=v.mbps+' Мбит/с · '+bytes(v.size)+' · '+v.ms+' мс';
+            if(self.updateNodeTable)self.updateNodeTable();
+        }).catch(function(e){info.textContent=e.message;}).finally(function(){start.disabled=false;});
+    },'primary');
+    ui.showModal('Скорость · '+n.name,[info,node('div','at-actions',[start,self.button('Закрыть',function(){ui.hideModal();},'ghost')])]);
+}
+function atlasPriorities(self){
+    var data=self.data, order=(data.settings.favorite_order||[]).slice(),list=node('div','at-content'),box=node('select','at-input',[]),notice=node('p','at-footnote');
+    function draw(){
+        var available=data.nodes.filter(function(n){return n.eligible!==false && n.key!==data.settings.favorite_profile && order.indexOf(n.key)<0;});
+        box.replaceChildren.apply(box,available.map(function(n){return atlasElement('option',{value:n.key},n.name+' · '+n.subscription);}));
+        list.replaceChildren.apply(list,order.map(function(key,i){
+            var n=data.nodes.find(function(x){return x.key===key;});
+            return node('div','at-actions',[node('strong','',label((i+1)+'. '+(n?n.name+' · '+n.subscription:'Нет в подписке'))),self.button('↑',function(){order.splice(i,1);order.splice(i-1,0,key);draw();},'small',!i),self.button('Убрать',function(){order.splice(i,1);draw();},'small')]);
+        }));
+        notice.textContent=order.length+' из 16';
+    }
+    draw();
+    ui.showModal('Избранные по приоритету',[node('p','at-footnote',label('В авторежиме первым проверяется любимый профиль, затем доступные избранные по порядку, затем остальные. Сохраняются фильтры секций.')),list,notice,box,node('div','at-actions',[self.button('Добавить',function(){if(box.value&&order.length<16&&order.indexOf(box.value)<0){order.push(box.value);draw();}},'small'),self.button('Отмена',function(){ui.hideModal();},'ghost'),self.button('Сохранить',function(){return result(api.saveSettings({favorite_order:order})).then(function(v){ui.hideModal();return v.needs_apply?self.action('apply'):self.reload();}).catch(error);},'primary')])]);
+}
+function atlasListReview(self){
+    var response=node('div','at-footnote');
+    var check=self.button('Проверить со скачанными списками',function(){
+        check.disabled=true;response.textContent='Сравнение…';
+        return result(api.insights('lists','')).then(function(v){
+            response.replaceChildren(node('strong','',label('Списков · '+v.count+' · пересечений '+v.issues.length+(v.issues.length===30?'+':'')+(v.partial?' · неполная проверка':''))),node('div','',v.issues.map(function(t){return node('p','',label(t));})));
+        }).catch(function(e){response.textContent=e.message;}).finally(function(){check.disabled=false;});
+    },'small');
+    return node('div','',[check,response]);
+}
+function atlasSummary(d){
+    var rt=d.runtime||{},st=d.selftest||{},checks=st.checks||[],mem=((d.resources||{}).system||{}).available_bytes;
+    function tested(id){var v=checks.find(function(x){return x.id===id;});return !v?'нет теста':v.ok?'ОК':'ошибка';}
+    var backup=(d.nodes||[]).filter(function(n){var m=(rt.measurements||{})[n.key];return n.key!==rt.selected&&n.eligible!==false&&m&&m.ok&&liveMeasurementFresh(m,d.settings.auto_interval_seconds);}).length;
+    return node('div','at-actions at-summary35',[pill(rt.wan_down?'WAN отключён':d.running?'Atlas запущен':'Atlas остановлен',rt.wan_down?'danger':'neutral'),pill('DNS · '+tested('router_dns'),'neutral'),pill('Прокси · '+tested('outbound_https'),'neutral'),pill('Запасных с пингом · '+backup,'neutral'),mem?pill('Свободно · '+bytes(mem),'neutral'):label(''),node('small','at-footnote',label(st.checked?'DNS и прокси по тесту '+date(st.checked):'DNS и прокси · запустите проверку Atlas'))]);
+}
+
 return view.extend({
     tab: 'overview',
     search: '',
@@ -587,6 +692,7 @@ return view.extend({
         autostart.setAttribute('aria-pressed',String(!!d.autostart));
         autostart.setAttribute('title',d.autostart ? 'После перезагрузки Atlas запускается сам. Нажмите, чтобы выключить автозапуск.' : 'После перезагрузки Atlas сам не запускается. Нажмите, чтобы включить автозапуск.');
         return node('div', 'at-content', [
+            atlasSummary(d),
             node('section','at-wizard-start',[node('div','',[node('span','at-start-label',label('БЫСТРАЯ НАСТРОЙКА')),node('h2','',label('Добавить секцию')),node('p','',label('Секция объединяет подключение и сайты, для которых оно используется.'))]),self.button('Создать секцию по вопросам',function(){self.setupWizard();},'primary at-wizard-launch',self.busy())]),
             node('section', 'at-hero at-service-summary', [
                 node('div', 'at-hero-copy', [node('h2', '', label(d.running && d.startup && ['restoring-dns','starting','waiting-clock','connecting-dns'].indexOf(d.startup.stage)>=0 ? 'Atlas запускается' : d.running ? 'Atlas запущен' : 'Atlas остановлен')),
@@ -709,6 +815,9 @@ return view.extend({
         var syncNote=node('p','at-footnote at-profile-sync-note',[],{hidden:true});
         var filterSummary = node('div', 'at-profile-filter-summary', [], { role: 'status', 'aria-live': 'polite' });
         var showAll = node('input', '', [], { type: 'checkbox', checked: !!self.showExcludedProfiles });
+        function rate(n){var recent=(self.speeds||{})[n.key],m=measured[n.key]||{};return recent && Date.now()-recent.at<600000 ? recent.rate : (m.detail||{}).mbps||0;}
+        var sort=node('select','at-input at-profile-sort',[['base','Исходный порядок'],['ping','Пинг ↑'],['rating','Рейтинг ↓'],['speed','Скорость ↓'],['country','Страна'],['subscription','Подписка']].map(function(x){return atlasElement('option',{value:x[0],selected:x[0]===(self.sortBy||'base')},x[1]);}),{'aria-label':'Сортировка профилей',style:'width:auto;max-width:100%'});
+        sort.addEventListener('change',function(){self.sortBy=sort.value;self.nodePage=0;table();});
         var pingOnly=node('input','at-ping-only',[],{type:'checkbox',checked:!!self.pingOnly});
         var filterBar = node('div', 'at-profile-filter-bar', [filterSummary,atlasElement('label',{'class':'at-checkbox',title:'Только свежие успешные автоматические замеры'},[pingOnly,label('Только прошедшие пинг')]), atlasElement('label', { 'class': 'at-checkbox' }, [showAll, label('Показать все профили')])]);
         function table() {
@@ -727,6 +836,15 @@ return view.extend({
             var oldCount=Object.keys(oldMembers).length;syncNote.hidden=!oldCount;syncNote.textContent=oldCount ? 'Каталог изменён: в работающем движке осталось старых профилей — '+oldCount+'. Чтобы синхронизировать состав, нажмите «Применить изменения» в обзоре.' : '';
             if(self.pingOnly)filterSummary.replaceChildren(label('Свежий успешный пинг · '+visible.length+' из '+d.nodes.length));
             var matches = visible.filter(function(n) { return (n.name + ' ' + n.subscription).toLowerCase().indexOf(query) >= 0; });
+            if(self.sortBy && self.sortBy!=='base'){
+                var metric=function(n){
+                    var v=measured[n.key];
+                    if(self.sortBy==='speed')return -rate(n);
+                    if(!v||!v.ok||!liveMeasurementFresh(v,d.settings.auto_interval_seconds))return Infinity;
+                    return self.sortBy==='ping'?v.latency_ms:-(v.rating||0);
+                };
+                matches.sort(function(a,b){return ['country','subscription'].indexOf(self.sortBy)>=0?String(a[self.sortBy]||'яя').localeCompare(String(b[self.sortBy]||'яя'),'ru'):metric(a)-metric(b);});
+            }
             var size = 50, last = Math.max(0, Math.ceil(matches.length / size) - 1);
             self.nodePage = Math.max(0, Math.min(self.nodePage || 0, last));
             var offset = self.nodePage * size, list = matches.slice(offset, offset + size);
@@ -740,8 +858,8 @@ return view.extend({
                 node('tbody', '', list.map(function(n) {
                     var c = checks[n.key], live=measured[n.key],fresh=liveMeasurementFresh(live,d.settings.auto_interval_seconds);
                     var usage=activeProfiles[n.key],active=!!usage,favorite=d.settings.favorite_profile===n.key;
-                    var measurement=node('div','at-measurement',[node('strong','',label('Автопроверка')),live && fresh && live.ok && Number.isFinite(live.rating) ? pill(live.rating+'/100 · '+live.samples+' зам.',live.rating>=80?'success':live.rating>=50?'warning':'danger') : label(''),pill(live ? !fresh ? 'Замер устарел' : live.ok ? live.latency_ms+' мс' : 'Не прошёл' : 'Нет замера',live && fresh ? live.ok ? 'success at-latency' : 'danger' : 'neutral'),node('small','',label(live ? liveDate(live.checked_at) : n.eligible === false ? 'Профиль исключён фильтрами' : 'Ожидается успешный замер')),c ? node('small','',label('Вручную: '+(c.ok ? c.latency_ms+' мс' : 'не прошёл')+' · '+date(c.checked)),{'title':c.error || ''}) : label('')]);
-                    return node('tr', (active ? 'selected ' : '')+(favorite ? 'favorite' : ''), [node('td', '', [node('div','at-profile-title',[node('strong', '', label(n.name)),active ? pill('Активен','success') : label(''),favorite ? pill('Любимый','purple') : label('')]), node('small', '', label(n.server + ':' + n.port)), node('small','at-profile-meta',label(n.type.toUpperCase()+' · '+(n.country || '—')+' · '+n.subscription)), active ? node('small','at-profile-usage',label(usage.sections.length ? 'Секции: '+usage.sections.join(', ') : usage.sources.join(' · '))) : label(''), n.eligible === false ? pill('Исключён фильтром', 'neutral') : label('')]), node('td', '', pill(n.type.toUpperCase(), 'neutral')), node('td', '', [node('strong', '', label(n.country || 'Неизвестна')), node('small', '', label(n.country_source === 'exit-ip' ? 'Проверена по IP · ' + date(n.country_verified_at) : 'Метка провайдера')), self.button('Проверить IP выхода', function() { return self.action('geo_check', n.key); }, 'small', self.busy())]), node('td', '', label(n.subscription)), node('td', '', measurement), node('td', '', node('div','at-actions at-profile-actions',[node('div','at-compact-only',self.button('IP выхода',function(){return self.action('geo_check',n.key);},'small',self.busy())),self.button(favorite ? 'Убрать любимый' : '☆ Любимый',function(){
+                    var measurement=node('div','at-measurement',[node('strong','',label('Автопроверка')),live && fresh && live.ok && Number.isFinite(live.rating) ? node('button','at-pill '+(live.rating>=80?'success':live.rating>=50?'warning':'danger'),label(live.rating+'/100 · '+live.samples+' зам.'),{type:'button',title:'Из чего складывается рейтинг',click:function(){atlasRating(self,n,live);}}) : label(''),pill(live ? !fresh ? 'Замер устарел' : live.ok ? live.latency_ms+' мс' : 'Не прошёл' : 'Нет замера',live && fresh ? live.ok ? 'success at-latency' : 'danger' : 'neutral'),node('small','',label(live ? liveDate(live.checked_at) : n.eligible === false ? 'Профиль исключён фильтрами' : 'Ожидается успешный замер')),c ? node('small','',label('Вручную: '+(c.ok ? c.latency_ms+' мс' : 'не прошёл')+' · '+date(c.checked)),{'title':c.error || ''}) : label('')]);
+                    return node('tr', (active ? 'selected ' : '')+(favorite ? 'favorite' : ''), [node('td', '', [node('div','at-profile-title',[node('strong', '', label(n.name)),active ? pill('Активен','success') : label(''),favorite ? pill('Любимый','purple') : (d.settings.favorite_order||[]).indexOf(n.key)>=0 ? pill('★ '+(d.settings.favorite_order.indexOf(n.key)+1),'purple'): label('')]), node('small', '', label(n.server + ':' + n.port)), node('small','at-profile-meta',label(n.type.toUpperCase()+' · '+(n.country || '—')+' · '+n.subscription)), active ? node('small','at-profile-usage',label(usage.sections.length ? 'Секции: '+usage.sections.join(', ') : usage.sources.join(' · '))) : label(''), n.eligible === false ? pill('Исключён фильтром', 'neutral') : label('')]), node('td', '', pill(n.type.toUpperCase(), 'neutral')), node('td', '', [node('strong', '', label(n.country || 'Неизвестна')), node('small', '', label(n.country_source === 'exit-ip' ? 'Проверена по IP · ' + date(n.country_verified_at) : 'Метка провайдера')), self.button('Проверить IP выхода', function() { return self.action('geo_check', n.key); }, 'small', self.busy())]), node('td', '', label(n.subscription)), node('td', '', measurement), node('td', '', node('div','at-actions at-profile-actions',[node('div','at-compact-only',self.button('IP выхода',function(){return self.action('geo_check',n.key);},'small',self.busy())),self.button(favorite ? 'Убрать любимый' : '☆ Любимый',function(){
                         if(self.switchingProfile)return;
                         self.switchingProfile=true;
                         var key=favorite ? '' : n.key;
@@ -769,7 +887,7 @@ return view.extend({
                                 self.data=values[0];self.liveSections=values[1].sections || [];self.draw();
                             });
                         }).finally(function(){self.switchingProfile=false;});
-                    },'small',self.busy() || (!favorite && n.eligible===false)),self.button('К секциям',function(){self.navigate('routing');},'small',self.busy())]))]);
+                    },'small',self.busy() || (!favorite && n.eligible===false)),self.button(rate(n)?rate(n)+' Мбит/с':'Скорость',function(){atlasSpeed(self,n);},'small',!d.running||n.eligible===false),self.button('К секциям',function(){self.navigate('routing');},'small',self.busy())]))]);
                 }))]));
             if (!list.length) container.appendChild(!d.nodes.length ? self.empty('Серверов нет', 'Добавьте и обновите подписку.') : !self.showExcludedProfiles && !allowed.length ? self.empty('Все профили исключены фильтрами', 'Измените общие фильтры или включите «Показать все профили».') : self.pingOnly && !visible.length ? self.empty('Нет свежих успешных замеров', 'Дождитесь автопроверки или снимите флажок «Только прошедшие пинг».') : self.empty('Ничего не найдено', 'Измените запрос. Поиск идёт среди показанных профилей.'));
         }
@@ -785,7 +903,7 @@ return view.extend({
             node('section', 'at-card at-padded at-runtime-summary', [node('h3', '', label('Текущий общий профиль')), node('p', 'at-runtime-name', label(runtime.available && runtime.selected ? runtime.name : runtime.message || 'Данные движка недоступны')), runtime.selected ? node('p', 'at-footnote', label((runtime.automatic || d.settings.selected === 'auto' ? 'Автоматический режим' : 'Вручную') + ' · в активной группе: ' + runtime.candidate_count + (runtime.last_delay_ms ? ' · последний замер: ' + runtime.last_delay_ms + ' мс (' + liveDate(runtime.last_check) + ')' : ''))) : label(''), node('p', 'at-footnote', label('Выбор узла сам по себе не подтверждает доступность соединения. После изменения настроек активная группа обновляется при применении.'))]),
             (runtime.groups || []).length ? node('section', 'at-card at-padded', [node('h3', '', label('Пулы подписок')), node('div', '', (runtime.groups || []).map(function(g) { var sub = d.subscriptions.find(function(x) { return 'pool_' + x.id === g.group; }); return node('p', 'at-footnote', label((sub ? sub.name : g.group) + ': ' + g.name)); }))]) : label(''),
             eligible === 1 ? node('p', 'at-inline-error', label('Фильтры оставили один узел. При его отказе переключаться не на что; другая страна автоматически не добавится.')) : label(''),
-            runtime.wan_down ? node('p','at-inline-error',label('Нет внешнего подключения WAN. Автовыбор Atlas приостановлен.')) : label(''),filterBar, syncNote, search, pages, container, node('p', 'at-footnote', label('По умолчанию показаны только профили, прошедшие общие фильтры. Поиск действует среди показанных профилей на всех страницах. «Показать все профили» открывает и исключённые для просмотра; автовыбор по-прежнему использует только разрешённые.'))]);
+            runtime.wan_down ? node('p','at-inline-error',label('Нет внешнего подключения WAN. Автовыбор Atlas приостановлен.')) : label(''),filterBar, syncNote, search,node('div','at-actions',[sort,self.button('Избранные',function(){atlasPriorities(self);},'small'),self.button('Тест YouTube',function(){atlasVideoDialog(self);},'small',!d.running)]), pages, container, node('p', 'at-footnote', label('По умолчанию показаны только профили, прошедшие общие фильтры. Поиск действует среди показанных профилей на всех страницах. «Показать все профили» открывает и исключённые для просмотра; автовыбор по-прежнему использует только разрешённые.'))]);
     },
     autoDialog: function() {
         var self = this, s = self.data.settings;
@@ -1126,6 +1244,7 @@ return view.extend({
             var iface = node('input', 'at-input at-section-interface', [], { value: original.interface || '', placeholder: 'wg0' });
             var resolver = node('input', 'at-input at-section-resolver', [], { value: original.resolver || '', placeholder: 'https://dns.example/dns-query' });
             var resolveIp = node('select','at-input at-section-resolve-ip',[atlasElement('option',{value:'inherit',selected:original.resolve_real_ip == null},'Наследовать общую настройку'),atlasElement('option',{value:'on',selected:original.resolve_real_ip === true},'Включить для этой секции'),atlasElement('option',{value:'off',selected:original.resolve_real_ip === false},'Выключить для этой секции')]);
+            var videoChoice=node('input','',[],{type:'checkbox',checked:!!original.youtube_quality});
             var autoInterval = node('input','at-input at-section-auto-interval',[],{type:'number',min:0.01,step:'any',value:original.auto_interval_seconds == null ? '' : original.auto_interval_seconds,placeholder:'Наследовать'});
             var sectionIntervalUnit=node('select','at-input at-section-interval-unit',[atlasElement('option',{value:'1',selected:true},'Секунды'),atlasElement('option',{value:'60'},'Минуты')]);
             var previousSectionUnit=1;sectionIntervalUnit.addEventListener('change',function(){var next=Number(sectionIntervalUnit.value);if(autoInterval.value.trim())autoInterval.value=String(Math.round(Number(autoInterval.value)*previousSectionUnit)/next);previousSectionUnit=next;});
@@ -1176,7 +1295,7 @@ return view.extend({
                 node('p','at-footnote',label('ID секций для экспертных связей: '+(self.data.settings.sections || []).map(function(x){return x.name+': '+x.id;}).join(' · '))),
                 sites.element, extensions.element,
                 atlasElement('details',{},[atlasElement('summary',{},'UDP через TCP для этой секции'),self.field('UDP-over-TCP',sectionUot),self.field('Версия',sectionUotVersion),node('p','at-footnote',label('Для SOCKS и Shadowsocks обычного пула. Сервер должен поддерживать выбранную версию. Секция получает отдельные копии выходов; соседние секции сохраняют свои настройки. В экспертном JSON параметр задаётся в самом outbound.'))]),
-                atlasElement('details',{},[atlasElement('summary',{},'Автопроверка серверов этой секции'),self.field('Интервал',autoInterval),self.field('Единица времени',sectionIntervalUnit),self.field('Допустимая разница задержки, мс',autoTolerance),self.field('HTTPS URL проверки',autoUrl),node('p','at-footnote',label('Пустые поля наследуют общие значения. Для обычного прокси-пула заполненные поля создают независимый selector и URLTest. В экспертном JSON параметры URLTest задаются самим JSON.'))]),
+                atlasElement('details',{},[atlasElement('summary',{},'Автопроверка серверов этой секции'),node('label','at-checkbox',[videoChoice,label('Учитывать скорость YouTube в этой секции')]),self.field('Интервал',autoInterval),self.field('Единица времени',sectionIntervalUnit),self.field('Допустимая разница задержки, мс',autoTolerance),self.field('HTTPS URL проверки',autoUrl),node('p','at-footnote',label('Пустые поля наследуют общие значения. Для обычного прокси-пула заполненные поля создают независимый selector и URLTest. В экспертном JSON параметры URLTest задаются самим JSON.'))]),
                 atlasElement('details',{},[atlasElement('summary',{},'Исключения только из этой секции'),node('div','at-grid-2',[self.field('Исключить домены',fields.exclude_domains),self.field('Исключить IP назначения / CIDR',fields.exclude_cidrs),self.field('Исключить устройства / CIDR',fields.exclude_source_ips)]),node('p','at-footnote',label('Исключённый трафик проверяется следующими правилами. Это не глобальный прямой маршрут. IP назначения проверяется по известному движку адресу; для доменов с FakeIP используйте доменные исключения.'))]),
                 atlasElement('details',{'class':'at-section-connection-rules'},[atlasElement('summary',{},'Добавлено из соединений · '+(original.connection_rules || []).length),ownedRules.element]),
                 atlasElement('details', {}, [atlasElement('summary', {}, 'JSON outbound — расширенная конфигурация'), self.field('Объект, список или {"outbounds": […]}', json), node('p', 'at-footnote', label('Первый outbound — выход секции. Можно указать selector/urltest и связанные узлы с уникальными tag. Для связи с другой экспертной секцией используйте section_<ID секции>_<tag узла>. Несуществующие или выключенные выходы и циклы отвергаются при проверке конфигурации. Параметры протоколов проверяет установленный sing-box. Фильтры подписочного автовыбора к этому JSON не применяются. [] возвращает подписочный пул. Этот JSON может содержать пароли; доступен только администратору.'))]),
@@ -1199,6 +1318,7 @@ return view.extend({
                     updated.urltest_url=autoUrl.value.trim();
                     updated.connection_rules=ownedRules.values();
                     if(updated.connection_rules.length && policy.value!=='proxy')throw new Error('Сначала уберите правила из соединений или оставьте тип «Прокси».');
+                    updated.youtube_quality=policy.value==='proxy' && videoChoice.checked;
                     updated.site_checks=policy.value==='proxy' ? sites.values() : [];
                     Object.assign(updated,extensions.values());
                     delete updated.outbound_config_set;
@@ -1393,8 +1513,8 @@ return view.extend({
             node('section', 'at-card at-padded', [node('h3', '', label('Удалённые списки правил')), node('p','at-footnote',label('Здесь добавляют общие списки для всех секций: прямые исключения или блокировки. Для обычного прокси добавляйте список внутри «Настроить секцию». Выбор в меню только заполняет форму; затем сохраните, обновите списки и примените правила.')), atlasElement('details',{},[atlasElement('summary',{},'Поддерживаемые форматы файлов'), node('p', 'at-footnote', label('HTTP/HTTPS и локальные file:/// списки. Количество источников и записей не ограничено отдельным программным лимитом; учитывайте память роутера. Поддерживаются домены, hosts, CIDR, AdGuard DNS, sing-box JSON и SRS. SRS проверяется движком до сохранения; при ошибке загрузки остаётся прежняя рабочая версия. Параметры URL поддерживаются и скрыты в интерфейсе. Credentials запрещены. Локальным файлам расширение не требуется. JSON сохраняет все поддерживаемые движком поля и логические условия. Временные ошибки загрузки повторяются до трёх попыток. Пустое поле замены сохраняет прежнюю ссылку.'))]), self.field('Максимальный размер файла, МиБ',listMaxBytes,'По умолчанию 4; 0 — без ограничения. Для больших списков требуется достаточно памяти.'), self.field('Готовый список для всех секций', communitySelect), self.field('Что делать с сайтами списка', communityPolicy), self.button('Добавить список в общие правила', addCommunityList, 'ghost', self.busy()), pendingGlobalLists, node('label', 'at-checkbox', [fetchListsViaProxy, label('Загружать и обновлять списки через прокси Atlas; при сбое прямого fallback нет')]), self.field('Подписка для обновления', fetchListsSubscription, 'Общий авто-пул или отдельный авто-пул подписки.'), self.field('Секция для обновления', fetchListsSection, 'Имеет приоритет над подпиской; после изменения примените настройки.'), node('p', 'at-footnote', label('Для этой опции Atlas должен быть запущен и настройки применены. Запросы идут через закрытый loopback HTTP proxy выбранного пула.')), atlasElement('details',{},[atlasElement('summary',{},'Все источники списков — старый текстовый формат'),node('p','at-footnote',label('Для редактирования списков секции откройте саму секцию. Этот формат оставлен для общих источников и прежних настроек.')),self.field('Один список на строку: имя | HTTP/HTTPS URL или file:///путь | proxy/direct/exclude/interface/block/dnsblock | auto/domains/hosts/cidrs/adguard/json/srs | on/off | ID | интерфейс', remoteLists),listAssignments]),atlasElement('details',{},[atlasElement('summary',{},'Состояние загрузки всех списков'),listStatus])]),
             node('details','at-card at-padded at-overlaps',[
                 node('summary','',label('Проверка до применения · пересечения правил · '+(overlaps.length===30?'30+':overlaps.length))),
-                node('p','at-footnote',label('Сохранённые домены и сети. Условия устройств, порядок и двоичные списки проверяйте отдельно.')),
-                node('div','',overlaps.map(function(x){return node('div','at-footnote',label(x));}))
+                node('p','at-footnote',label('Возможные пересечения доменов и сетей. Порядок, ограничения устройств и сложные условия не учитываются.')),
+                atlasListReview(self),node('div','',overlaps.map(function(x){return node('div','at-footnote',label(x));}))
             ]),
             node('section', 'at-card at-padded', [node('h3', '', label('Транспорт и синхронизация')),
                 self.field('Предпочитать TCP для сайтов',tcpDomains,'Домены по одному на строку. Блокирует UDP/443 только для этих доменов и поддоменов. Приложения без поддержки TCP могут перестать работать.'),
@@ -1537,7 +1657,7 @@ return view.extend({
     connectionRuleDialog: function(connection,existing,removing) {
         var self=this,sections=(self.data.settings.sections || []).filter(function(s){return s.enabled && s.policy==='proxy';});
         if(!sections.length && !removing){error(new Error('Сначала создайте включённую прокси-секцию.'));return Promise.resolve();}
-        var ready=existing ? Promise.resolve({domain:'',site:'',cidr:'',related:[]}) : result(api.connectionRule('preview','','',{host:connection.host || '',destination:connection.destination || '',related:(self.monitor.connections || []).filter(function(c){return connection.source && c.source===connection.source;}).map(function(c){return c.host || '';}).slice(0,50)}));
+        var ready=existing ? Promise.resolve({domain:'',site:'',cidr:'',related:[]}) : result(api.connectionRule('preview','','',{host:connection.host || '',destination:connection.destination || '',related:(self.monitor.connections || []).filter(function(c){return connection.source && c.source===connection.source && c.host && c.host!==connection.host && (!Date.parse(connection.start)||!Date.parse(c.start)||Math.abs(Date.parse(c.start)-Date.parse(connection.start))<=12000);}).sort(function(a,b){return Math.abs(Date.parse(a.start)-Date.parse(connection.start))-Math.abs(Date.parse(b.start)-Date.parse(connection.start));}).map(function(c){return c.host || '';}).slice(0,50)}));
         return ready.then(function(target){
             var record=existing && existing.rule,identity=record ? record.id : '';
             var section=node('select','at-input at-connection-section',sections.map(function(s){return atlasElement('option',{value:s.id,selected:existing ? existing.section.id===s.id : false},s.name);}));
@@ -1563,7 +1683,7 @@ return view.extend({
                     !record && target.domain ? node('div','at-connection-suggestion',[atlasElement('label',{'class':'at-checkbox'},[useDomain,label('Добавить домен')]),scope]) : label(''),
                     !record && target.cidr ? atlasElement('label',{'class':'at-checkbox'},[useIP,label('Добавить IP '+target.cidr+' — он может использоваться другими сайтами')]) : label(''),
                     node('div','at-grid-2',[self.field('Домены и все их поддомены',domains),self.field('Публичные IP',ips)]),
-                    target.related.length ? atlasElement('details',{},[atlasElement('summary',{},'Другие сайты этого устройства'),node('p','at-footnote',label('Это могут быть другие приложения. Выбирайте только нужные адреса.')),extra]) : label(''),
+                    target.related.length ? atlasElement('details',{},[atlasElement('summary',{},'Другие сайты этого устройства'),node('p','at-footnote',label('Подсказки по одновременным соединениям устройства. Возможны другие приложения. Проверьте адреса перед добавлением.')),extra]) : label(''),
                     node('p','at-footnote',label('Это явное назначение сайта для всех устройств, с приоритетом перед обычными секциями. Глобальные исключения сохраняют приоритет.'))
                 ]),
                 node('p','at-footnote',label(self.data.running ? 'Применение перезапустит Atlas. Затем откройте сайт заново.' : 'Правило сохранится; начнёт работать после запуска Atlas.')),message,

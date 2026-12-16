@@ -619,6 +619,7 @@ class AdaptiveWorker:
         self.retry_connection=retry_connection
         self.published={}
         self.retried=set()
+        self.outcomes={}
         self.activity=threading.Event()
         self.queue=queue.Queue(maxsize=128)
         self.stop=threading.Event()
@@ -716,7 +717,8 @@ class AdaptiveWorker:
         try:
             check=self.stall_verifier if stalled else self.verifier
             if not self.stop.is_set() and self._allowed(host,address):
-                success=check(host) is True
+                verdict=check(host)
+                success='direct' if verdict=='direct' else verdict is True
         except Exception:
             pass
         finally:
@@ -763,6 +765,8 @@ class AdaptiveWorker:
         # of the network probe budget, but bound their match work as well.
         now=self.policy.now()
         if now<self.pause_until:return
+        # A recently confirmed direct TLS response wins over a weak stall signal.
+        if stalled and now<self.outcomes.get(host,0):return
         if now-self.policy.last_probe.get(host,-float('inf'))<self.policy.cooldown:return
         while self.lookups and now-self.lookups[0]>=60:self.lookups.popleft()
         if len(self.lookups)>=self.policy.max_probes*2:return
@@ -875,7 +879,16 @@ class AdaptiveWorker:
         try:threading.Thread(target=run_check,daemon=True).start()
         except RuntimeError:self.pending.discard(host)
 
+    def _remember(self,host,verdict):
+        previous=self.outcomes.get(host,0)
+        self.outcomes.pop(host,None)
+        now=self.policy.now()
+        if verdict=='direct':self.outcomes[host]=now+180
+        elif verdict is False:self.outcomes[host]=now+(300 if previous else 90)
+        while len(self.outcomes)>256:del self.outcomes[next(iter(self.outcomes))]
+
     def _finish_refresh(self,host,result):
+        self._remember(host,result)
         now=self.policy.now()
         end=self.policy.active.get(host,0)
         if end<=now:return
@@ -910,7 +923,10 @@ class AdaptiveWorker:
                     self.pending.discard(host)
                     if len(completed)==4:
                         self._finish_refresh(host,success)
-                    elif success and self.policy.now()>=self.pause_until and not self.stop.is_set() and self._allowed(host,address):
+                    elif success is not True:
+                        self._remember(host,success)
+                    elif success is True and self.policy.now()>=self.pause_until and not self.stop.is_set() and self._allowed(host,address):
+                        self._remember(host,True)
                         if self.policy.activate(host) and self.recheck:
                             self.dirty=True
                             self.promoted.discard(host)

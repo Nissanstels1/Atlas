@@ -1,0 +1,348 @@
+--- a/common/atlas/race.go
++++ b/common/atlas/race.go
+@@ -2,6 +2,8 @@
+ 
+ import (
+ 	"context"
++	"errors"
++	"io"
+ 	"net"
+ 	"net/netip"
+ 	"sync"
+@@ -43,10 +45,14 @@
+ 
+ type firstConn struct {
+ 	net.Conn
+-	host  string
+-	ip    netip.Addr
+-	start time.Time
+-	once  sync.Once
++	host        string
++	ip          netip.Addr
++	start       time.Time
++	once        sync.Once
++	first, last time.Time
++	bytes       int
++	done        bool
++	guard       sync.Mutex
+ }
+ 
+ func (c *firstConn) Read(p []byte) (int, error) {
+@@ -61,6 +67,33 @@
+ 			Observe(c.host, "first", d)
+ 			Measured(c.host, c.ip, d, now)
+ 		})
++	}
++	c.guard.Lock()
++	defer c.guard.Unlock()
++	if !c.done {
++		now := time.Now()
++		if c.first.IsZero() && n > 0 {
++			c.first = now
++		}
++		if !c.last.IsZero() && now.Sub(c.last) > 2*time.Second && c.bytes >= 32768 && c.bytes < 262144 && n > 0 {
++			// Treat a single pause as weak evidence. Long idle connections may be reused.
++			if now.Sub(c.last) < 6*time.Second {
++				Measured(c.host, c.ip, 900*time.Millisecond, now)
++			}
++			c.done = true
++		}
++		c.bytes += n
++		c.last = now
++		if c.bytes >= 262144 {
++			elapsed := now.Sub(c.first)
++			if elapsed > 0 {
++				Measured(c.host, c.ip, c.first.Sub(c.start)+min(elapsed/3, time.Second), now)
++			}
++			c.done = true
++		} else if e != nil && !errors.Is(e, io.EOF) && c.bytes > 0 && now.Sub(c.start) < 10*time.Second {
++			Measured(c.host, c.ip, time.Second, now)
++			c.done = true
++		}
+ 	}
+ 	return n, e
+ }
+--- /dev/null
++++ b/common/atlas/video.go
+@@ -0,0 +1,35 @@
++package atlas
++
++import (
++	"strings"
++	"sync"
++	"sync/atomic"
++)
++
++var videoMu sync.Mutex
++var totals = map[string]*atomic.Int64{}
++
++func VideoCounter(host, key string) *atomic.Int64 {
++	host = strings.ToLower(strings.TrimSuffix(host, "."))
++	if !strings.HasSuffix(host, ".googlevideo.com") || key == "" || len(key) > 128 {
++		return nil
++	}
++	videoMu.Lock()
++	defer videoMu.Unlock()
++	if v := totals[key]; v != nil {
++		return v
++	}
++	prune(totals, key, 256)
++	v := new(atomic.Int64)
++	totals[key] = v
++	return v
++}
++func VideoTotals() map[string]int64 {
++	videoMu.Lock()
++	defer videoMu.Unlock()
++	result := map[string]int64{}
++	for k, v := range totals {
++		result[k] = v.Load()
++	}
++	return result
++}
+--- a/experimental/clashapi/server.go
++++ b/experimental/clashapi/server.go
+@@ -125,6 +125,9 @@
+ 		r.Get("/logs", getLogs(s.ctx, logFactory))
+ 		r.Get("/traffic", traffic(s.ctx, trafficManager))
+ 		r.Get("/version", version)
++		r.Get("/atlas-video", func(w http.ResponseWriter, r *http.Request) {
++			render.JSON(w, r, render.M{"bytes": atlas.VideoTotals()})
++		})
+ 		r.Get("/atlas-slow", func(w http.ResponseWriter, r *http.Request) { render.JSON(w, r, render.M{"items": atlas.Recent()}) })
+ 		r.Mount("/configs", configRouter(s, logFactory))
+ 		r.Mount("/proxies", proxyRouter(s, s.router))
+--- a/experimental/clashapi/trafficontrol/tracker.go
++++ b/experimental/clashapi/trafficontrol/tracker.go
+@@ -150,6 +150,7 @@
+ 	if host == "" {
+ 		host = metadata.Domain
+ 	}
++	counter := atlas.VideoCounter(host, outbound)
+ 	monitor := atlas.Auto && outbound == "direct" && metadata.Destination.Port == 443 && host != ""
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
+@@ -170,6 +171,9 @@
+ 			if monitor && total >= 1024 && total-n < 1024 {
+ 				atlas.Signal(host, "tcp", time.Now())
+ 			}
++			if counter != nil {
++				counter.Add(n)
++			}
+ 			manager.PushDownloaded(n)
+ 		}}),
+ 		metadata: TrackerMetadata{
+@@ -247,6 +251,7 @@
+ 	if host == "" {
+ 		host = metadata.Domain
+ 	}
++	counter := atlas.VideoCounter(host, outbound)
+ 	monitor := atlas.Auto && outbound == "direct" && metadata.Destination.Port == 443 && host != ""
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
+@@ -261,6 +266,9 @@
+ 		}}, []N.CountFunc{func(n int64) {
+ 			if download.Add(n) == n && monitor {
+ 				atlas.Signal(host, "udp", time.Now())
++			}
++			if counter != nil {
++				counter.Add(n)
+ 			}
+ 			manager.PushDownloaded(n)
+ 		}}),
+--- a/common/urltest/download.go
++++ b/common/urltest/download.go
+@@ -1,85 +1,92 @@
+-package urltest
+-
+-import (
+-	"context"
+-	"errors"
+-	"io"
+-	"net/http"
+-	"net/url"
+-	"strconv"
+-	"time"
+-
+-	E "github.com/sagernet/sing/common/exceptions"
+-	M "github.com/sagernet/sing/common/metadata"
+-	N "github.com/sagernet/sing/common/network"
+-)
+-
+-// DownloadTestSize is how much of the body a download test reads at most: 64 KiB. Connections
+-// to foreign servers are reported frozen after 16-20 KB, or 25 packets, in either direction
+-// (net4people/bbs#490); 64 KiB is 45 full-size segments, past the largest reported threshold
+-// three times over, and what the default test URL asks the server for.
+-const DownloadTestSize = 64 * 1024
+-
+-// ErrDownloadStopped is the failure of a download test that says something about the link:
+-// the body began and then stopped, by a stall or a close, before the size arrived. Any other
+-// failure (a status, a TLS error, no body at all, a body the server announced shorter than
+-// the size) is the test's own and proves nothing about the member.
+-var ErrDownloadStopped = E.New("download stopped")
+-
+-// DownloadTest fetches link through detour and reads DownloadTestSize bytes of the body. It
+-// returns the bytes received and the time they took; the error is ErrDownloadStopped when
+-// the body stopped on the way (see there), another error when the test could not run.
+-func DownloadTest(ctx context.Context, link string, detour N.Dialer) (received int64, elapsed time.Duration, err error) {
+-	linkURL, err := url.Parse(link)
+-	if err != nil {
+-		return
+-	}
+-	hostname := linkURL.Hostname()
+-	port := linkURL.Port()
+-	if port == "" {
+-		switch linkURL.Scheme {
+-		case "http":
+-			port = "80"
+-		case "https":
+-			port = "443"
+-		}
+-	}
+-	start := time.Now()
+-	instance, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(hostname, port))
+-	if err != nil {
+-		return
+-	}
+-	defer instance.Close()
+-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+-	if err != nil {
+-		return
+-	}
+-	// a server that honours ranges sends no more than is read (the default one does not: its
+-	// bytes= query sets the size); one that does not is cut off by the read itself. With a
+-	// range Go asks for no compression either; the flag below says so explicitly.
+-	req.Header.Set("Range", "bytes=0-"+strconv.Itoa(DownloadTestSize-1))
+-	client := probeClient(ctx, instance)
+-	defer client.CloseIdleConnections()
+-	resp, err := client.Do(req)
+-	if err != nil {
+-		return
+-	}
+-	defer resp.Body.Close()
+-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+-		return 0, 0, E.New("HTTP ", resp.StatusCode)
+-	}
+-	received, err = io.CopyN(io.Discard, resp.Body, DownloadTestSize)
+-	elapsed = time.Since(start)
+-	switch {
+-	case err == nil:
+-		return received, elapsed, nil
+-	case received == 0:
+-		return 0, elapsed, E.Cause(err, "no body")
+-	case errors.Is(err, io.EOF) && (resp.ContentLength < 0 || received == resp.ContentLength):
+-		// the whole body, as far as can be told, and it is shorter than the size: the URL
+-		// cannot show what the test is for
+-		return received, elapsed, E.New("the body is ", received, " bytes, ", DownloadTestSize, " needed")
+-	default:
+-		return received, elapsed, E.Cause(ErrDownloadStopped, "after ", received, " bytes")
+-	}
+-}
++package urltest
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++	"strconv"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// DownloadTestSize is how much of the body a download test reads at most: 64 KiB. Connections
++// to foreign servers are reported frozen after 16-20 KB, or 25 packets, in either direction
++// (net4people/bbs#490); 64 KiB is 45 full-size segments, past the largest reported threshold
++// three times over, and what the default test URL asks the server for.
++const DownloadTestSize = 64 * 1024
++
++// ErrDownloadStopped is the failure of a download test that says something about the link:
++// the body began and then stopped, by a stall or a close, before the size arrived. Any other
++// failure (a status, a TLS error, no body at all, a body the server announced shorter than
++// the size) is the test's own and proves nothing about the member.
++var ErrDownloadStopped = E.New("download stopped")
++
++// DownloadTest fetches link through detour and reads DownloadTestSize bytes of the body. It
++// returns the bytes received and the time they took; the error is ErrDownloadStopped when
++// the body stopped on the way (see there), another error when the test could not run.
++func DownloadTest(ctx context.Context, link string, detour N.Dialer) (received int64, elapsed time.Duration, err error) {
++	return DownloadSized(ctx, link, detour, DownloadTestSize)
++}
++func DownloadSized(ctx context.Context, link string, detour N.Dialer, size int) (received int64, elapsed time.Duration, err error) {
++	if size != DownloadTestSize && size != 4*1024*1024 {
++		return 0, 0, E.New("invalid sample")
++	}
++
++	linkURL, err := url.Parse(link)
++	if err != nil {
++		return
++	}
++	hostname := linkURL.Hostname()
++	port := linkURL.Port()
++	if port == "" {
++		switch linkURL.Scheme {
++		case "http":
++			port = "80"
++		case "https":
++			port = "443"
++		}
++	}
++	start := time.Now()
++	instance, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(hostname, port))
++	if err != nil {
++		return
++	}
++	defer instance.Close()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
++	if err != nil {
++		return
++	}
++	// a server that honours ranges sends no more than is read (the default one does not: its
++	// bytes= query sets the size); one that does not is cut off by the read itself. With a
++	// range Go asks for no compression either; the flag below says so explicitly.
++	req.Header.Set("Range", "bytes=0-"+strconv.Itoa(size-1))
++	client := probeClient(ctx, instance)
++	defer client.CloseIdleConnections()
++	resp, err := client.Do(req)
++	if err != nil {
++		return
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
++		return 0, 0, E.New("HTTP ", resp.StatusCode)
++	}
++	received, err = io.CopyN(io.Discard, resp.Body, int64(size))
++	elapsed = time.Since(start)
++	switch {
++	case err == nil:
++		return received, elapsed, nil
++	case received == 0:
++		return 0, elapsed, E.Cause(err, "no body")
++	case errors.Is(err, io.EOF) && (resp.ContentLength < 0 || received == resp.ContentLength):
++		// the whole body, as far as can be told, and it is shorter than the size: the URL
++		// cannot show what the test is for
++		return received, elapsed, E.New("the body is ", received, " bytes, ", size, " needed")
++	default:
++		return received, elapsed, E.Cause(ErrDownloadStopped, "after ", received, " bytes")
++	}
++}
+--- a/experimental/clashapi/proxy_download.go
++++ b/experimental/clashapi/proxy_download.go
+@@ -41,7 +41,11 @@
+ 		defer cancel()
+ 		stop := context.AfterFunc(r.Context(), cancel)
+ 		defer stop()
+-		received, elapsed, testErr := urltest.DownloadTest(ctx, link, proxy)
+-		render.JSON(w, r, render.M{"ok": testErr == nil && received == urltest.DownloadTestSize, "received": received, "elapsed_ms": elapsed.Milliseconds()})
++		size := urltest.DownloadTestSize
++		if r.URL.Query().Get("speed") == "1" && link == "https://speed.cloudflare.com/__down?bytes=4194304" {
++			size = 4 * 1024 * 1024
++		}
++		received, elapsed, testErr := urltest.DownloadSized(ctx, link, proxy, size)
++		render.JSON(w, r, render.M{"ok": testErr == nil && received == int64(size), "received": received, "elapsed_ms": elapsed.Milliseconds()})
+ 	}
+ }

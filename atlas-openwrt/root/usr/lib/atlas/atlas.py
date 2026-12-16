@@ -33,6 +33,7 @@ from planner import safe_config, explain_route, conflicts
 from firewall_diag import inspect as inspect_firewall
 from version import VERSION
 import network_policy
+from resources import snapshot
 from backups import MAX_BACKUP_BYTES, make_backup, restore_state
 from urllib.parse import urlsplit, quote, urlencode
 from download_policy import DownloadPolicy
@@ -58,7 +59,7 @@ METHODS = {'status': {'revision':'','view':''}, 'save_subscription': {'id': '', 
            'get_profiles': {'id': ''}, 'section_details': {'id': ''},
            'config_preview': {'validate':False}, 'route_explain': {'query':{}}, 'section_clone': {'id':'','name':''}, 'set_autostart': {'enabled':False},
            'service_logs': {}, 'nft_diagnostics': {}, 'security_compare': {'observations':{}},
-           'export_backup': {}, 'restore_backup': {'content': ''}, 'diagnostic_report': {},
+           'export_backup': {}, 'restore_backup': {'content': ''}, 'diagnostic_report': {}, 'insights': {'kind':'','key':''},
            'delete_subscription': {'id': ''}, 'save_settings': {'settings': {}},
            'import_rules': {'content': '', 'target': ''},
            'action': {'operation': '', 'id': ''}, 'monitor': {}, 'dashboard_access': {}, 'section_dashboard': {}, 'section_select': {'id':'','group':'','member':''},
@@ -380,13 +381,16 @@ def add_ratings(measurements):
                 history=saved
     except (OSError,ValueError):pass
     from quality import score
+    quality=traffic_quality()
     for key,v in measurements.items():
         if not v['ok']:continue
         samples=history.get('samples',{}).get(key,[])
         series=[x['delay'] for x in samples[-4:] if isinstance(x,dict) and x.get('time')!=v['checked_at'] and type(x.get('delay'))==int and 0<x['delay']<=60000]
         series.append(v['latency_ms'])
         misses=abs(history.get('misses',{}).get(key,0))
-        v['rating']=max(0,min(100,round(100-score(series,{},misses)/5)))
+        q=quality.get(key,{})
+        v['rating']=max(0,min(100,round(100-score(series,q,misses)/5)))
+        v['detail']=dict(delays=series,misses=misses,mbps=q.get('mbps'),stall=q.get('hold',0)>time.monotonic(),youtube=q.get('yt_mbps'))
         v['samples']=len(series)
 
 def wan_down():
@@ -653,7 +657,11 @@ def traffic_quality():
     try:
         data=read_json(RUN/'traffic-quality.json',{})
         now=time.monotonic()
-        return {k:v for k,v in data.items() if isinstance(v,dict) and 0<=now-v['at']<=180}
+        rates={k:v for k,v in data.items() if isinstance(v,dict) and 0<=now-v['at']<=180}
+        for key,v in read_json(RUN/'speed-samples.json',{}).items():
+            if isinstance(v,dict) and 0<=now-v['at']<=600 and not rates.get(key,{}).get('mbps'):
+                rates[key]=dict(rates.get(key,{}),mbps=v['mbps'],manual=True)
+        return rates
     except (OSError,ValueError,TypeError,KeyError,AttributeError):return {}
 
 
@@ -696,7 +704,7 @@ def remember_auto_history(proxies):
                     if count<0:count=-count
                     elif prior!=old.get(tag):count=max(0,count-1)
                     if count:new_misses[tag]=count
-                    output[tag]=dict(entry,history=prior,quality=quality.get(tag,{}),misses=count)
+                    output[tag]=dict(entry,history=prior,quality=quality.get(tag,quality.get(tag[-32:],{})),misses=count)
             elif prior:
                 count=misses.get(tag,0)
                 new_misses[tag]=count if count<0 else -min(3,count+1)
@@ -746,7 +754,10 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
             score = -recent
         elif settings['auto_strategy'] == 'smart':
             from quality import score as smart_score
-            score=smart_score(delays,proxy.get('quality',{}),proxy.get('misses',0))
+            quality=proxy.get('quality',{})
+            score=smart_score(delays,quality,proxy.get('misses',0))
+            if settings.get('youtube_quality') and 0<=time.monotonic()-quality.get('yt_at',-1000)<=180:
+                score-=min(240,quality.get('yt_mbps',0)*5)
         elif settings['auto_strategy'] == 'stable':
             score = jitter * 2 + mean
         else:
@@ -760,8 +771,8 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
         healthy=[x for x in candidates if max(proxies[x[4]].get('hold',0),proxies[x[4]].get('quality',{}).get('hold',0))<=clock]
         if healthy:candidates=healthy
     favorite=settings.get('favorite_profile','')
-    if favorite and any(item[4]==favorite for item in candidates):
-        return favorite
+    for preferred_key in [favorite]+settings.get('favorite_order',[]):
+        if preferred_key and any(item[4]==preferred_key for item in candidates):return preferred_key
     if settings['auto_strategy']=='smart' and previous and any(x[4]==previous for x in candidates):
         if video_busy({previous:proxies[previous].get('quality',{})}):return previous
     return rank_auto_candidates(candidates, settings, previous)
@@ -1004,20 +1015,21 @@ def watch_favorite_failure(stop,signal=None):
             if cached is None or latest!=stamp:
                 cached=state();stamp=latest;plans={};refresh=0;retry={}
             settings=cached['settings']
-            if not custom_auto_policy(settings) or wan_down():
+            if wan_down():
                 if signal:signal.take()
                 continue
             now=time.monotonic()
             if now<next_attempt:continue
             events=signal.take() if signal else set()
-            if settings.get('auto_strategy')=='smart' and not events and now>=sample_at:
-                sample_at=now+10
+            if not events and now>=sample_at:
+                sample_at=now+(10 if custom_auto_policy(settings) else 25)
                 try:
                     rates=meter.observe(clash_request('GET','/connections',timeout=.5),now)
                     if rates or (RUN/'traffic-quality.json').exists():
                         if rates:atomic(RUN/'traffic-quality.json',rates)
                         else:(RUN/'traffic-quality.json').unlink(missing_ok=True)
                 except (AtlasError,OSError,ValueError,TypeError,AttributeError,http.client.HTTPException):pass
+            if not custom_auto_policy(settings):continue
             next_attempt=now+.8
             proxies=clash_request(timeout=2).get('proxies',{})
             if not plans or now>=refresh or any(proxies.get(tag,{}).get('now')!=v[0] for tag,v in plans.items()):
@@ -1085,6 +1097,9 @@ def automatic_groups(current, nodes, proxies):
             if prefix:
                 members=[dict(n,key=prefix+n['key']) for n in members]
             policy=dict(settings)
+            if section.get('youtube_quality'):
+                policy.update(auto_strategy='smart',youtube_quality=True)
+            policy['favorite_order']=[prefix+k for k in settings.get('favorite_order',[])] if prefix else settings.get('favorite_order',[])
             for field in ('urltest_fallbacks','urltest_download_check','urltest_download_url','site_checks'):
                 policy[field]=section.get(field, [] if field=='urltest_fallbacks' else 'default' if field=='urltest_download_check' else '')
             if prefix:
@@ -1207,10 +1222,10 @@ def quick_profiles(current, previous):
                 raise AtlasError('Профиль не входит в секцию')
             targets[tag]=defaults[tag]=key
         elif tag not in groups:raise AtlasError('Секция недоступна')
-    favorite_change=favorite!=old['favorite_profile'] or settings['selected']!=old['selected']
+    favorite_change=settings.get('favorite_order')!=old.get('favorite_order') or favorite!=old['favorite_profile'] or settings['selected']!=old['selected']
     if favorite_change and settings['selected']=='auto' and 'proxy' not in live:
         raise AtlasError('Основная группа недоступна')
-    if settings['auto_strategy'] in ('stable','smart'):live=remember_auto_history(live)
+    if settings['auto_strategy'] in ('stable','smart') or any(s.get('youtube_quality') for s in settings.get('sections',[])):live=remember_auto_history(live)
     deadline=time.monotonic()+2.5
     for tag,(members,native,policy) in groups.items():
         if tag not in changed and not favorite_change:continue
@@ -1256,7 +1271,7 @@ def automatic_select(current):
     custom = custom_auto_policy(settings)
     try:
         proxies = clash_request().get('proxies', {})
-        if settings['auto_strategy'] in ('stable','smart'):proxies=remember_auto_history(proxies)
+        if settings['auto_strategy'] in ('stable','smart') or any(s.get('youtube_quality') for s in settings.get('sections',[])):proxies=remember_auto_history(proxies)
         groups = automatic_groups(current, nodes, proxies)
         # A running guarded engine has no native Auto member. After removing
         # the last favorite continue ranking until the next regular restart.
@@ -2880,6 +2895,7 @@ def status_update(revision,view):
     job=active_job()
     running=service_running()
     reply={'ok':True,'partial':True,'revision':revision,'running':running,'job':job}
+    if view=='overview':reply['resources']=snapshot({})
     if running and view in ('overview','nodes'):
         # The controller owns live measurements. Only caller-visible fields
         # are returned, never full outbounds, endpoint credentials or headers.
@@ -2959,7 +2975,7 @@ def public_status():
     return {'ok': True, 'revision':revision, 'running': running, 'engine': engine_version(), 'engine_features': __import__('engine_features').capabilities(BINARY),
             'subscriptions': subscriptions, 'nodes': nodes, 'interfaces': sorted(system_interfaces()), 'settings': public_settings,
             'srs_stats': public_srs_stats(current['settings'].get('remote_lists',[])),
-            'runtime': runtime_status(raw_nodes, running), 'eligible_count': len(eligible),
+            'resources':snapshot(active_config),'runtime': runtime_status(raw_nodes, running), 'eligible_count': len(eligible),
             'checks': read_json(RUN / 'checks.json', {}), 'job': active_job(),
             'applied': read_json(RUN / 'applied.json', {}), 'privacy': privacy,
             'privacy_egress': read_json(RUN / 'privacy-egress.json', {}),
@@ -3060,6 +3076,38 @@ def dispatch(method, args):
         return status_update(args.get('revision'),args.get('view'))
     if method == 'monitor':
         return runtime_monitor()
+    if method=='insights':
+        kind=args.get('kind')
+        if kind=='lists':
+            from list_review import comparison
+            with named_lock('list-review.lock'):
+                return comparison(state()['settings'],DATA,RUN,BINARY)
+        if kind=='video':
+            values=clash_request('GET','/atlas-video',timeout=1).get('bytes',{})
+            totals={}
+            for name,count in values.items():
+                tag=base_tag(name)
+                if tag!='direct' and not re.fullmatch(r'(?:section_[a-f0-9]{16}_)?[a-f0-9]{32}',tag):continue
+                key=tag[-32:]
+                if type(count)==int and count>=0:totals[key]=totals.get(key,0)+count
+            return dict(ok=True,totals=totals,clock=time.monotonic())
+        if kind=='speed':
+            key=args.get('key')
+            if not isinstance(key,str) or not re.fullmatch('[a-f0-9]{32}',key):raise AtlasError('Выберите профиль')
+            with named_lock('manual-speed.lock'):
+                current=state()
+                if not any(n['key']==key for n in selection_nodes(current,validated=True)):raise AtlasError('Профиль исключён фильтром')
+                reply=clash_request('GET','/proxies/'+key+'/download?'+urlencode(dict(url='https://speed.cloudflare.com/__down?bytes=4194304',timeout=4500,speed=1)),timeout=5.5)
+                size=reply.get('received',0)
+                duration=reply.get('elapsed_ms',0)
+                if type(size)!=int or not 131072<=size<=4194304 or type(duration)!=int or duration<=0:raise AtlasError('Не удалось получить достаточно данных через профиль')
+                rate=round(size*8/duration/1000,2)
+                samples=read_json(RUN/'speed-samples.json',{})
+                samples.pop(key,None)
+                samples[key]=dict(mbps=rate,at=time.monotonic())
+                atomic(RUN/'speed-samples.json',dict(list(samples.items())[-128:]))
+                return dict(ok=True,mbps=rate,size=size,ms=duration)
+        raise AtlasError('Неизвестный вид проверки')
     if method == 'adaptive_list':
         return dict(ok=True, **adaptive_status(service_running()))
     with locked():
@@ -3423,6 +3471,12 @@ def dispatch(method, args):
         elif method == 'save_settings':
             previous = copy.deepcopy(current)
             submitted = copy.deepcopy(args.get('settings', {}))
+            if set(submitted)=={'favorite_order'}:
+                current['settings']=validate_settings(dict(current['settings'],favorite_order=submitted['favorite_order']))
+                result=quick_profiles(current,previous)
+                if result is not None:return result
+                atomic(STATE,current)
+                return {'ok':True,'needs_apply':True}
             if set(submitted)=={'quick_favorite'}:
                 key=submitted['quick_favorite']
                 current['settings']=validate_settings(dict(current['settings'],favorite_profile=key,
@@ -3792,7 +3846,7 @@ def supervise_engine():
                         return {'mode':'inactive'}
                     return latest
                 verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'])
-                stalled_verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True)
+                stalled_verifier=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True,report_direct=True)
                 adaptive_worker=AdaptiveWorker(RUN/'adaptive-rules.json',adaptive_settings,verifier,suppressed=adaptive_suppressed,
                     connection_snapshot=lambda:clash_request('GET','/connections',timeout=2),stall_verifier=stalled_verifier,
                     recheck=atlas_verifier(adaptive_settings,listener['listen_port'],user['username'],user['password'],require_direct_failure=True,report_direct=True),

@@ -51,23 +51,23 @@ class Features(unittest.TestCase):
     if args[-1]=='--managed':p.write_bytes(b'changed')
    from types import SimpleNamespace
    with patch.object(updater,'STATE',p),patch.object(updater.shutil,'disk_usage',return_value=SimpleNamespace(free=2**30)),patch.object(updater,'package'),patch.object(updater,'invoke',side_effect=run),patch.object(updater,'verify',side_effect=[Exception(),None]):
-    with self.assertRaisesRegex(updater.UpdateError,'восстановлена'):updater.install('0.36.0',False)
+    with self.assertRaisesRegex(updater.UpdateError,'восстановлена'):updater.install('0.37.0',False)
    self.assertEqual(calls,['--managed','--rollback'])
    self.assertEqual(p.read_bytes(),b'old')
  def test_signed(self):
   from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
   from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
   k=Ed25519PrivateKey.generate()
-  data=(hashlib.sha256(b'good').hexdigest()+'  Atlas-0.35.0-aarch64-opkg.run\n').encode()
+  data=(hashlib.sha256(b'good').hexdigest()+'  Atlas-0.36.0-aarch64-opkg.run\n').encode()
   with patch.object(updater,'KEY',k.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)),patch.object(updater,'fetch',side_effect=[data,k.sign(data),data+k.sign(data),k.sign(data)]):
-   updater.manifest('0.35.0','aarch64-opkg')
-   with self.assertRaises(updater.UpdateError):updater.manifest('0.35.0','aarch64-opkg')
+   updater.manifest('0.36.0','aarch64-opkg')
+   with self.assertRaises(updater.UpdateError):updater.manifest('0.36.0','aarch64-opkg')
  def test_wrong_bytes(self):
   with tempfile.TemporaryDirectory() as d,patch.object(updater,'platform',return_value='aarch64-opkg'),patch.object(updater,'manifest',return_value=('url','0'*64)),patch.object(updater,'fetch'):
-   with self.assertRaises(updater.UpdateError):updater.package('0.35.0',Path(d)/'test.run')
+   with self.assertRaises(updater.UpdateError):updater.package('0.36.0',Path(d)/'test.run')
  def test_version(self):
-  with patch.object(updater,'fetch',return_value=b'[{"tag_name":"v0.35.0-beta"},{"tag_name":"v0.36.0-beta","draft":true}]'):
-   self.assertEqual(updater.latest(),'0.35.0')
+  with patch.object(updater,'fetch',return_value=b'[{"tag_name":"v0.36.0-beta"},{"tag_name":"v0.37.0-beta","draft":true}]'):
+   self.assertEqual(updater.latest(),'0.36.0')
  def test_stream_cannot_override_filters(self):
   a,b='a'*32,'b'*32
   settings=dict(preferred_countries=[],auto_strategy='smart',auto_interval_seconds=60,auto_tolerance_ms=0,min_ping_ms=0,max_ping_ms=120)

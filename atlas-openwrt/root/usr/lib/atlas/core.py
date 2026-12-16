@@ -1066,7 +1066,7 @@ def defaults():
     return {'version': 1, 'subscriptions': [], 'settings': {'mode': 'rules', 'selected': 'auto',
         'domains': [], 'cidrs': [], 'bypass_domains': [], 'bypass_cidrs': [], 'interval_hours': 12, 'list_catalogue': [],
         'countries': [], 'excluded_countries': [], 'preferred_countries': [], 'require_verified_countries': False, 'protocols': [], 'include_names': [], 'exclude_names': [],
-        'group_order': False, 'auto_interval_seconds': 60, 'auto_tolerance_ms': 80, 'interrupt_connections': False, 'favorite_profile': '',
+        'group_order': False, 'auto_interval_seconds': 60, 'auto_tolerance_ms': 80, 'interrupt_connections': False, 'favorite_profile': '', 'favorite_order': [],
         'auto_strategy': 'fastest', 'min_ping_ms': 0, 'max_ping_ms': 0,
         'urltest_url': 'https://www.gstatic.com/generate_204',
         'urltest_fallbacks': [], 'urltest_download_check': 'default', 'urltest_download_url': '',
@@ -1141,6 +1141,9 @@ def validate_settings(data):
         raise AtlasError('Автоматический прокси доступен в режиме маршрутизации по правилам')
     if not isinstance(result['selected'], str) or not re.fullmatch(r'auto|[a-f0-9]{32}', result['selected']):
         raise AtlasError('Некорректный выбор узла')
+    order=result['favorite_order']
+    if not isinstance(order,list) or len(order)>16 or any(not isinstance(k,str) or not re.fullmatch('[a-f0-9]{32}',k) for k in order) or len(set(order))!=len(order):
+        raise AtlasError('Выберите до 16 разных избранных профилей')
     if not isinstance(result['favorite_profile'],str) or not re.fullmatch(r'(?:[a-f0-9]{32})?',result['favorite_profile']):
         raise AtlasError('Некорректный любимый профиль')
     if type(result['interval_hours']) is not int or not 1 <= result['interval_hours'] <= 168:
@@ -1451,7 +1454,7 @@ def validate_settings(data):
     sections, names = [], set()
     for section in result['sections']:
         required = {'name', 'policy', 'domains', 'cidrs', 'source_ips'}
-        allowed = required | {'connection_rules', 'routed_source_ips', 'pools', 'pool', 'interface', 'resolver', 'source_interfaces', 'ports', 'networks', 'id', 'enabled', 'mixed_proxy', 'outbound_config', 'exclude_domains', 'exclude_cidrs', 'exclude_source_ips', 'resolve_real_ip', 'auto_interval_seconds', 'auto_tolerance_ms', 'urltest_url', 'udp_over_tcp', 'udp_over_tcp_version', 'urltest_fallbacks', 'urltest_download_check', 'urltest_download_url', 'site_checks'}
+        allowed = required | {'youtube_quality','connection_rules', 'routed_source_ips', 'pools', 'pool', 'interface', 'resolver', 'source_interfaces', 'ports', 'networks', 'id', 'enabled', 'mixed_proxy', 'outbound_config', 'exclude_domains', 'exclude_cidrs', 'exclude_source_ips', 'resolve_real_ip', 'auto_interval_seconds', 'auto_tolerance_ms', 'urltest_url', 'udp_over_tcp', 'udp_over_tcp_version', 'urltest_fallbacks', 'urltest_download_check', 'urltest_download_url', 'site_checks'}
         if not isinstance(section, dict) or required - set(section) or set(section) - allowed:
             raise AtlasError('Некорректная секция маршрутизации')
         section = dict(section)
@@ -1542,7 +1545,8 @@ def validate_settings(data):
             raise AtlasError('DNS-сервер секции требует домен и политику маршрутизации')
         if pool and section['policy'] != 'proxy':
             raise AtlasError('Пул подписки можно задать только для политики proxy')
-        normalized = {'name': name, 'policy': section['policy'], 'pool': pool, 'pools': pools, 'interface': interface, 'resolver': resolver}
+        if type(section.get('youtube_quality',False)) is not bool:raise AtlasError('Проверьте настройку YouTube')
+        normalized = {'youtube_quality':section.get('youtube_quality',False) and section['policy']=='proxy','name': name, 'policy': section['policy'], 'pool': pool, 'pools': pools, 'interface': interface, 'resolver': resolver}
         normalized.update({key:section[key] for key in ('resolve_real_ip','auto_interval_seconds','auto_tolerance_ms','urltest_url','udp_over_tcp','udp_over_tcp_version','urltest_fallbacks','urltest_download_check','urltest_download_url','site_checks')})
         if type(section['enabled']) is not bool or not isinstance(section['id'], str) or not re.fullmatch('[a-f0-9]{16}', section['id']):
             raise AtlasError('Некорректный ID или флаг секции')
@@ -1799,7 +1803,7 @@ def all_nodes(state, *, copy_nodes=True):
     return nodes
 
 def custom_auto_policy(settings):
-    return bool(settings.get('warm_reserve')) or bool(settings.get('favorite_profile')) or settings['auto_strategy'] != 'fastest' or bool(settings['preferred_countries']) or bool(settings['min_ping_ms'] or settings['max_ping_ms']) or any(s.get('enabled',True) and s.get('site_checks') for s in settings['sections'])
+    return bool(settings.get('favorite_order')) or any(s.get('enabled') and s.get('youtube_quality') for s in settings.get('sections',[])) or bool(settings.get('warm_reserve')) or bool(settings.get('favorite_profile')) or settings['auto_strategy'] != 'fastest' or bool(settings['preferred_countries']) or bool(settings['min_ping_ms'] or settings['max_ping_ms']) or any(s.get('enabled',True) and s.get('site_checks') for s in settings['sections'])
 
 
 def rank_auto_candidates(candidates, settings, previous=None):
@@ -2013,7 +2017,7 @@ def make_config(state, tun=True, mixed_port=2080, probe_node=None, api_secret=No
             outs.extend(extra)
         else:
             target = (pool_tags[section['pool']] if section['pool'] else 'proxy') if section['policy'] == 'proxy' else interface_tags[section['interface']] if section['policy'] == 'interface' else 'direct'
-            if section['policy']=='proxy' and (section.get('pools') is not None or section.get('site_checks') or section['urltest_fallbacks'] or section['urltest_download_check']!='default' or any(section[k] is not None if k!='urltest_url' else bool(section[k]) for k in ('auto_interval_seconds','auto_tolerance_ms','urltest_url')) or any(section[k] is not None for k in ('udp_over_tcp','udp_over_tcp_version'))):
+            if section['policy']=='proxy' and (section.get('youtube_quality') or section.get('pools') is not None or section.get('site_checks') or section['urltest_fallbacks'] or section['urltest_download_check']!='default' or any(section[k] is not None if k!='urltest_url' else bool(section[k]) for k in ('auto_interval_seconds','auto_tolerance_ms','urltest_url')) or any(section[k] is not None for k in ('udp_over_tcp','udp_over_tcp_version'))):
                 members=[tag for tag in tags if (not section.get('pools') or tag[:16] in section['pools']) and (not section['pool'] or tag.startswith(section['pool']))]
                 if not members and no_profiles and settings['dns_fallback_direct_doh']:
                     members = tags[:]

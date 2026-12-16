@@ -25,6 +25,7 @@
           "export_backup",
           "restore_backup",
           "diagnostic_report",
+          "insights",
           "section_dashboard",
           "section_select",
           "dashboard_access",

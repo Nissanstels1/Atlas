@@ -22,13 +22,14 @@ def tun_mtu(settings,route=Path('/proc/net/route'),interfaces=Path('/sys/class/n
 
 def conflicts(settings):
     # Compare only explicit rule scopes, never expand external binary lists.
-    issues=[]
+    issues=[];exact={}
     sources=[('Блокировка',settings.get('blocked_domains',[]),[]),
              ('Напрямую',settings.get('bypass_domains',[]),settings.get('bypass_cidrs',[])),
              ('Общий прокси',settings.get('domains',[]),settings.get('cidrs',[]))]
     for s in settings.get('sections',[]):
         if not s.get('enabled',True):continue
         name='Секция '+s.get('name',s.get('id',''))
+        for host in s.get('exact',[]):exact.setdefault(host.lower().strip('.'),set()).add(name)
         sources.append((name,s.get('domains',[]),s.get('cidrs',[])))
         for r in s.get('connection_rules',[]):
             if r.get('enabled',True):sources.append((name,r.get('domains',[]),r.get('cidrs',[])))
@@ -39,8 +40,8 @@ def conflicts(settings):
         for text in cidrs:
             try:nets.append((ipaddress.ip_network(text,strict=False),label))
             except ValueError:pass
-    for host,names in domains.items():
-        labels=set(names)
+    for host in dict.fromkeys([*domains,*exact]):
+        labels=set(domains.get(host,()))|set(exact.get(host,()))
         tail=host
         while '.' in tail:
             tail=tail.split('.',1)[1]
