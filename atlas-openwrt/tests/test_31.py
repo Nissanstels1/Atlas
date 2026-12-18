@@ -42,6 +42,7 @@ class Features(unittest.TestCase):
   w._observe_recovery(sample(0),3)
   w._observe_recovery(sample(5000),4)
   self.assertEqual(w.pause_until,0)
+ @patch.object(updater,'VERSION','0.36.0')
  def test_rollback(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'state.json';p.write_bytes(b'old')
@@ -65,6 +66,7 @@ class Features(unittest.TestCase):
  def test_wrong_bytes(self):
   with tempfile.TemporaryDirectory() as d,patch.object(updater,'platform',return_value='aarch64-opkg'),patch.object(updater,'manifest',return_value=('url','0'*64)),patch.object(updater,'fetch'):
    with self.assertRaises(updater.UpdateError):updater.package('0.36.0',Path(d)/'test.run')
+ @patch.object(updater,'VERSION','0.36.0')
  def test_version(self):
   with patch.object(updater,'fetch',return_value=b'[{"tag_name":"v0.36.0-beta"},{"tag_name":"v0.37.0-beta","draft":true}]'):
    self.assertEqual(updater.latest(),'0.36.0')

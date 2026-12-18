@@ -1,0 +1,222 @@
+--- /dev/null
++++ b/common/urltest/youtube.go
+@@ -0,0 +1,140 @@
++package urltest
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"strings"
++	"time"
++)
++
++const ytAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
++
++var ytID = regexp.MustCompile("^[a-zA-Z0-9_-]{11}$")
++
++type videoFormat struct {
++	URL      string
++	MimeType string
++	Itag     int
++}
++
++func validMedia(raw string) bool {
++	u, e := url.Parse(raw)
++	return e == nil && len(raw) < 16384 && u.Scheme == "https" && u.User == nil && u.Port() == "" && strings.HasSuffix(u.Hostname(), ".googlevideo.com") && u.Path == "/videoplayback"
++}
++func stream(data []byte, id string) (string, int, string) {
++	var p struct {
++		PlayabilityStatus struct{ Status string }
++		VideoDetails      struct{ VideoID string }
++		StreamingData     struct {
++			AdaptiveFormats []videoFormat
++			Formats         []videoFormat
++		}
++	}
++	if json.Unmarshal(data, &p) != nil {
++		return "", 0, "player"
++	}
++	if p.PlayabilityStatus.Status == "LOGIN_REQUIRED" {
++		return "", 0, "login"
++	}
++	if p.PlayabilityStatus.Status != "OK" || p.VideoDetails.VideoID != id {
++		return "", 0, "unavailable"
++	}
++	fs := append(p.StreamingData.AdaptiveFormats, p.StreamingData.Formats...)
++	for _, itag := range []int{315, 313, 308, 303, 299, 137, 248, 136, 247, 135, 244, 134, 243, 18, 0} {
++		for _, f := range fs {
++			if (itag == 0 || itag == f.Itag) && (strings.HasPrefix(f.MimeType, "video/mp4") || strings.HasPrefix(f.MimeType, "video/webm")) && validMedia(f.URL) {
++				return f.URL, f.Itag, ""
++			}
++		}
++	}
++	return "", 0, "format"
++}
++func YouTube(ctx context.Context, d N.Dialer, id string, kib int) map[string]any {
++	result := map[string]any{"error": "input"}
++	if !ytID.MatchString(id) || (kib != 128 && kib != 1024 && kib != 4096) {
++		return result
++	}
++	send := func(req *http.Request) (*http.Response, error) {
++		conn, err := d.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(req.URL.Hostname(), "443"))
++		if err != nil {
++			return nil, err
++		}
++		req.Close = true
++		req.Header.Set("User-Agent", ytAgent)
++		resp, err := probeClient(ctx, conn).Do(req)
++		if err != nil {
++			conn.Close()
++		}
++		return resp, err
++	}
++	body := fmt.Sprintf(`{"context":{"client":{"clientName":"ANDROID","clientVersion":"20.10.38","hl":"en","androidSdkVersion":32,"osName":"Android","osVersion":"12"}},"videoId":"%s"}`, id)
++	req, _ := http.NewRequestWithContext(ctx, "POST", "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", strings.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	result["error"] = "player"
++	r, err := send(req)
++	if err != nil {
++		return result
++	}
++	data, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
++	r.Body.Close()
++	result["metadata"] = len(data)
++	if r.StatusCode == 429 {
++		result["error"] = "limit"
++		return result
++	}
++	if err != nil || r.StatusCode != 200 {
++		return result
++	}
++	link, itag, reason := stream(data, id)
++	if reason != "" {
++		result["error"] = reason
++		return result
++	}
++	result["itag"] = itag
++	size := kib * 1024
++	req, _ = http.NewRequestWithContext(ctx, "GET", link, nil)
++	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
++	start := time.Now()
++	result["error"] = "cdn"
++	r, err = send(req)
++	if err != nil {
++		return result
++	}
++	defer r.Body.Close()
++	if r.StatusCode == 429 {
++		result["error"] = "limit"
++		return result
++	}
++	if r.StatusCode == 403 {
++		result["error"] = "denied"
++		return result
++	}
++	if (r.StatusCode != 200 && r.StatusCode != 206) || !strings.HasPrefix(r.Header.Get("Content-Type"), "video/") {
++		return result
++	}
++	prefix := make([]byte, 12)
++	if _, err = io.ReadFull(r.Body, prefix); err != nil || !(bytes.Equal(prefix[4:8], []byte("ftyp")) || bytes.Equal(prefix[:4], []byte{26, 69, 223, 163})) {
++		result["error"] = "format"
++		return result
++	}
++	first := time.Now()
++	result["first"] = max(int64(1), first.Sub(start).Milliseconds())
++	n, err := io.CopyN(io.Discard, r.Body, int64(size-12))
++	result["received"] = n + 12
++	if err != nil {
++		result["error"] = "partial"
++		return result
++	}
++	result["ms"] = max(int64(1), time.Since(start).Milliseconds())
++	result["transfer"] = max(int64(1), time.Since(first).Milliseconds())
++	delete(result, "error")
++	return result
++}
+--- /dev/null
++++ b/common/urltest/youtube_test.go
+@@ -0,0 +1,37 @@
++package urltest
++
++import (
++	"context"
++	N "github.com/sagernet/sing/common/network"
++	"os"
++	"testing"
++	"time"
++)
++
++func TestAtlasMedia(t *testing.T) {
++	for _, u := range []string{"https://googlevideo.com.evil.example/videoplayback", "http://x.googlevideo.com/videoplayback", "https://x.googlevideo.com:123/videoplayback", "https://1.1.1.1/videoplayback", "https://x.googlevideo.com/other"} {
++		if validMedia(u) {
++			t.Fatal(u)
++		}
++	}
++	if !validMedia("https://r1.googlevideo.com/videoplayback?id=1") {
++		t.Fatal("valid URL")
++	}
++	if _, _, e := stream([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}`), "x"); e != "login" {
++		t.Fatal(e)
++	}
++}
++func TestAtlasLive(t *testing.T) {
++	if os.Getenv("ATLAS_LIVE_YT") != "yes" {
++		t.Skip()
++	}
++	for _, size := range []int{128, 1024, 4096} {
++		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++		v := YouTube(ctx, N.SystemDialer, "aqz-KE-bpKQ", size)
++		cancel()
++		t.Log(v)
++		if v["error"] != nil {
++			t.FailNow()
++		}
++	}
++}
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -30,6 +30,7 @@
+ 		r.Get("/", getProxy(server))
+ 		r.Get("/delay", getProxyDelay(server))
+ 		r.Get("/download", getProxyDownload(server))
++		r.Get("/youtube", getYouTube(server))
+ 		r.Put("/", updateProxy)
+ 	})
+ 	return r
+--- a/experimental/clashapi/proxy_download.go
++++ b/experimental/clashapi/proxy_download.go
+@@ -49,3 +49,26 @@
+ 		render.JSON(w, r, render.M{"ok": testErr == nil && received == int64(size), "received": received, "elapsed_ms": elapsed.Milliseconds()})
+ 	}
+ }
++
++func getYouTube(server *Server) func(http.ResponseWriter, *http.Request) {
++	return func(w http.ResponseWriter, r *http.Request) {
++		p := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
++		if _, group := p.(adapter.OutboundGroup); group || p.Type() == C.TypeDirect || p.Type() == C.TypeBlock || p.Type() == C.TypeDNS {
++			http.Error(w, "invalid", 400)
++			return
++		}
++		select {
++		case downloadSlots <- struct{}{}:
++			defer func() { <-downloadSlots }()
++		default:
++			http.Error(w, "busy", 503)
++			return
++		}
++		ctx, cancel := context.WithTimeout(server.ctx, 12*time.Second)
++		defer cancel()
++		stop := context.AfterFunc(r.Context(), cancel)
++		defer stop()
++		kib, _ := strconv.Atoi(r.URL.Query().Get("kib"))
++		render.JSON(w, r, urltest.YouTube(ctx, p, r.URL.Query().Get("id"), kib))
++	}
++}

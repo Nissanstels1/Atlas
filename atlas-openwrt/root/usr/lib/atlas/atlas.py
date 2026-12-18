@@ -661,6 +661,13 @@ def traffic_quality():
         for key,v in read_json(RUN/'speed-samples.json',{}).items():
             if isinstance(v,dict) and 0<=now-v['at']<=600 and not rates.get(key,{}).get('mbps'):
                 rates[key]=dict(rates.get(key,{}),mbps=v['mbps'],manual=True)
+        if (RUN/'yt-batch.json').exists():
+            import video_batch
+            batch=video_batch.current(sys.modules[__name__])
+            if batch.get('reason')=='done':
+                for key,row in batch['rows'].items():
+                    if row.get('tests',0)>=2:
+                        rates[key]=dict(rates.get(key,{}),yt_score=row['score'])
         return rates
     except (OSError,ValueError,TypeError,KeyError,AttributeError):return {}
 
@@ -775,6 +782,14 @@ def auto_choice(nodes, settings, proxies, now=None, previous=None):
         if preferred_key and any(item[4]==preferred_key for item in candidates):return preferred_key
     if settings['auto_strategy']=='smart' and previous and any(x[4]==previous for x in candidates):
         if video_busy({previous:proxies[previous].get('quality',{})}):return previous
+    if settings.get('youtube_quality'):
+        rank=min((x[0],x[1]) for x in candidates) if candidates else None
+        tested=[(proxies[x[4]].get('quality',{}).get('yt_score'),x[4]) for x in candidates if x[:2]==rank]
+        tested=[(s,k) for s,k in tested if s is not None]
+        if tested:
+            top=max(tested)[0]
+            if any(k==previous and s>=top-3 for s,k in tested):return previous
+            return next(k for s,k in tested if s==top)
     return rank_auto_candidates(candidates, settings, previous)
 
 
@@ -3083,6 +3098,9 @@ def dispatch(method, args):
         return runtime_monitor()
     if method=='insights':
         kind=args.get('kind')
+        if kind in ('yt-batch','yt-status','yt-cancel'):
+            import video_batch
+            return video_batch.rpc(sys.modules[__name__],kind,args.get('key'))
         if kind=='lists':
             from list_review import comparison
             with named_lock('list-review.lock'):
@@ -4003,6 +4021,10 @@ def main():
         print(json.dumps(METHODS))
         return
     setup()
+    if len(sys.argv)==3 and sys.argv[1]=='yt-batch' and re.fullmatch('[a-f0-9]{24}',sys.argv[2]):
+        import video_batch
+        video_batch.run(sys.modules[__name__],sys.argv[2])
+        return
     if len(sys.argv)>1 and sys.argv[1]=='startup-pending':
         startup_report('starting',local_ready=False)
         return

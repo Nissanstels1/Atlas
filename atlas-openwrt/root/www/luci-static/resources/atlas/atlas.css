@@ -319,3 +319,6 @@
 .atlas .at-profile-rows .at-measurement small{flex-basis:100%}
 .atlas .at-profile-rows .at-profile-actions{flex-flow:row wrap;gap:4px}
 .atlas .at-profile-rows .at-profile-actions button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+
+.at-yt-line{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:3px 12px;padding:6px 0;border-bottom:1px solid #8686a633;overflow-wrap:anywhere;font-size:13px}
+.at-yt-line span{font-variant-numeric:tabular-nums}
