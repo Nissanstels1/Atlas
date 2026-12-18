@@ -824,6 +824,8 @@ class ReserveSignal:
         self.wake=threading.Event()
 
     def offer(self,line):
+        if line.startswith(b'atlas-pending '):
+            line=b'connection: open connection to pending using outbound/proxy['+line[14:].strip()+b']:'
         if b'connection: open connection to ' not in line:return
         m=re.search(rb'using outbound/[a-zA-Z0-9_-]+\[([a-z0-9_]{32,120})\]:',line)
         if not m:return
@@ -1049,7 +1051,10 @@ def watch_favorite_failure(stop,signal=None):
                 if key in retry or active not in proxies:continue
                 if active not in events and proxies[active].get('history'):continue
                 retry[key]=now+10
-                if not choices or not proxies.get(tag,{}).get("all") or not try_reserve(cached,groups,plans,*key,stop,proxies):
+                if not choices:
+                    if wan_down() or reserve_check(*key) is not False:continue
+                    automatic_select_from_worker(stop)
+                elif not proxies.get(tag,{}).get("all") or not try_reserve(cached,groups,plans,*key,stop,proxies):
                     automatic_select_from_worker(stop)
                 refresh=0
                 break
@@ -3082,6 +3087,33 @@ def dispatch(method, args):
             from list_review import comparison
             with named_lock('list-review.lock'):
                 return comparison(state()['settings'],DATA,RUN,BINARY)
+        if kind=='devices':
+            rows=clash_request('GET','/connections',timeout=2).get('connections') or []
+            sources=set()
+            for row in rows[:1024]:
+                try:ip=ipaddress.ip_address(row['metadata']['sourceIP'])
+                except (KeyError,ValueError,TypeError):continue
+                if ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local):sources.add(str(ip))
+            return dict(ok=True,devices=sorted(sources)[:64])
+        if kind in ('yt-start','yt-read','yt-stop'):
+            import secrets
+            token=args.get('key')
+            if not isinstance(token,str) or len(token)>100:raise AtlasError('Некорректный тест')
+            if kind=='yt-start':
+                key,_,source=token.partition('|')
+                try:ip=ipaddress.ip_address(source)
+                except ValueError:raise AtlasError('Укажите локальный IP устройства')
+                if not ip.is_private or ip.is_loopback or ip.is_unspecified or ip.is_link_local:raise AtlasError('Нужен адрес устройства в домашней сети')
+                if not re.fullmatch('[a-f0-9]{32}',key) or not any(n['key']==key for n in selection_nodes(state(),validated=True)):raise AtlasError('Профиль исключён фильтром')
+                if key not in clash_request().get('proxies',{}):raise AtlasError('Профиль отсутствует в работающем движке')
+                token=secrets.token_hex(16)
+                body=dict(action='start',id=token,name=key,source=str(ip))
+            else:
+                if not re.fullmatch('[a-f0-9]{32}',token):raise AtlasError('Некорректный тест')
+                body=dict(action=kind[3:],id=token)
+            data=clash_request('POST','/atlas-trial',body)
+            if not data.get('ok'):raise AtlasError('Дождитесь завершения предыдущего замера или начните заново')
+            return dict(data,token=token)
         if kind=='video':
             values=clash_request('GET','/atlas-video',timeout=1).get('bytes',{})
             totals={}
@@ -3899,6 +3931,9 @@ def supervise_engine():
                 while True:
                     line=child.stderr.readline(8192)
                     if not line:break
+                    if line.startswith(b'atlas-pending '):
+                        reserve_signal.offer(line)
+                        continue
                     severity=severity_pattern.search(line[:128])
                     if severity:forward=levels[severity.group(1).decode('ascii').lower()]>=minimum
                     elif line.startswith((b'panic:',b'fatal error:')):forward=True

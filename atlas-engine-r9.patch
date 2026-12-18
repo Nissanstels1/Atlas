@@ -1,0 +1,236 @@
+--- /dev/null
++++ b/common/atlas/trial.go
+@@ -0,0 +1,65 @@
++package atlas
++
++import (
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++type Trial struct {
++	ID, Key string
++	Source  netip.Addr
++	Start   time.Time
++	Bytes   atomic.Int64
++	Seconds [30]atomic.Int64
++}
++
++var trial atomic.Pointer[Trial]
++var trialMu sync.Mutex
++
++func TrialCommand(action, id, source, key string) map[string]any {
++	trialMu.Lock()
++	defer trialMu.Unlock()
++	t := trial.Load()
++	if action == "start" {
++		ip, err := netip.ParseAddr(source)
++		if err != nil || !ip.IsPrivate() || len(id) != 32 || len(key) < 32 || len(key) > 128 || (t != nil && time.Since(t.Start) < 30*time.Second) {
++			return map[string]any{"ok": false}
++		}
++		t = &Trial{ID: id, Source: ip.Unmap(), Key: key, Start: time.Now()}
++		trial.Store(t)
++	}
++	if t == nil || id != t.ID {
++		return map[string]any{"ok": false}
++	}
++	elapsed := time.Since(t.Start)
++	if action == "stop" {
++		trial.Store(nil)
++	}
++	var peak int64
++	for i := range t.Seconds {
++		if n := t.Seconds[i].Load(); n > peak {
++			peak = n
++		}
++	}
++	return map[string]any{"ok": true, "bytes": t.Bytes.Load(), "peak": peak, "ms": min(elapsed.Milliseconds(), int64(30000))}
++}
++func MatchVideo(ip netip.Addr, host string) *Trial {
++	t := trial.Load()
++	if t == nil || ip.Unmap() != t.Source || time.Since(t.Start) >= 30*time.Second || !strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".googlevideo.com") {
++		return nil
++	}
++	return t
++}
++func (t *Trial) Add(n int64) {
++	if t != trial.Load() {
++		return
++	}
++	sec := int(time.Since(t.Start) / time.Second)
++	if sec >= 0 && sec < 30 {
++		t.Bytes.Add(n)
++		t.Seconds[sec].Add(n)
++	}
++}
+--- a/route/route.go
++++ b/route/route.go
+@@ -148,6 +148,19 @@
+ 		selectedOutbound = defaultOutbound
+ 	}
+ 
++	if metadata.Destination.Port == 443 {
++		host := metadata.Destination.Fqdn
++		if host == "" {
++			host = metadata.Domain
++		}
++		if t := atlas.MatchVideo(metadata.Source.Addr, host); t != nil {
++			if group, ok := selectedOutbound.(adapter.OutboundGroup); ok && group.Now() != "policy-block" && common.Contains(group.All(), t.Key) {
++				if candidate, found := r.outbound.Outbound(t.Key); found && common.Contains(candidate.Network(), N.NetworkTCP) && candidate.Type() != C.TypeDirect && candidate.Type() != C.TypeBlock {
++					selectedOutbound = candidate
++				}
++			}
++		}
++	}
+ 	if r.wouldLoopToInbound(&metadata, selectedOutbound) {
+ 		buf.ReleaseMulti(buffers)
+ 		return &inboundLoopError{metadata.Inbound, E.New("refused connection to the address of inbound ", metadata.Inbound, " (", metadata.Destination, "): not hijacked, would loop")}
+@@ -285,6 +298,19 @@
+ 		if host != "" && atlas.PreferTCP(host, time.Now()) {
+ 			N.ReleaseMultiPacketBuffer(packetBuffers)
+ 			return (&R.RuleActionReject{Method: C.RuleActionRejectMethodDefault, NoDrop: true}).Error(ctx)
++		}
++	}
++	if metadata.Destination.Port == 443 {
++		host := metadata.Destination.Fqdn
++		if host == "" {
++			host = metadata.Domain
++		}
++		if t := atlas.MatchVideo(metadata.Source.Addr, host); t != nil {
++			if group, ok := selectedOutbound.(adapter.OutboundGroup); ok && group.Now() != "policy-block" && common.Contains(group.All(), t.Key) {
++				if candidate, found := r.outbound.Outbound(t.Key); found && common.Contains(candidate.Network(), N.NetworkUDP) && candidate.Type() != C.TypeDirect && candidate.Type() != C.TypeBlock {
++					selectedOutbound = candidate
++				}
++			}
+ 		}
+ 	}
+ 	if r.wouldLoopToInbound(&metadata, selectedOutbound) {
+--- a/experimental/clashapi/server.go
++++ b/experimental/clashapi/server.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"bytes"
+ 	"context"
++
+ 	"errors"
+ 	"github.com/sagernet/sing-box/common/atlas"
+ 	"net"
+@@ -125,6 +126,14 @@
+ 		r.Get("/logs", getLogs(s.ctx, logFactory))
+ 		r.Get("/traffic", traffic(s.ctx, trafficManager))
+ 		r.Get("/version", version)
++		r.Post("/atlas-trial", func(w http.ResponseWriter, r *http.Request) {
++			var req struct{ Action, ID, Source, Name string }
++			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil {
++				http.Error(w, "invalid", 400)
++				return
++			}
++			render.JSON(w, r, atlas.TrialCommand(req.Action, req.ID, req.Source, req.Name))
++		})
+ 		r.Get("/atlas-video", func(w http.ResponseWriter, r *http.Request) {
+ 			render.JSON(w, r, render.M{"bytes": atlas.VideoTotals()})
+ 		})
+--- a/experimental/clashapi/trafficontrol/tracker.go
++++ b/experimental/clashapi/trafficontrol/tracker.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"github.com/sagernet/sing-box/common/atlas"
+ 	"net"
++	"os"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -151,13 +152,19 @@
+ 		host = metadata.Domain
+ 	}
+ 	counter := atlas.VideoCounter(host, outbound)
++	trial := atlas.MatchVideo(metadata.Source.Addr, host)
++	if trial != nil && (trial.Key != outbound || metadata.Destination.Port != 443) {
++		trial = nil
++	}
+ 	monitor := atlas.Auto && outbound == "direct" && metadata.Destination.Port == 443 && host != ""
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
+ 	began := time.Now()
+ 	tracker := &TCPConn{
+ 		ExtendedConn: bufio.NewCounterConn(conn, []N.CountFunc{func(n int64) {
+-			upload.Add(n)
++			if upload.Add(n) == n && metadata.Destination.Port == 443 {
++				watchResponse(outbound, download)
++			}
+ 			manager.PushUploaded(n)
+ 		}}, []N.CountFunc{func(n int64) {
+ 			total := download.Add(n)
+@@ -173,6 +180,9 @@
+ 			}
+ 			if counter != nil {
+ 				counter.Add(n)
++				if trial != nil {
++					trial.Add(n)
++				}
+ 			}
+ 			manager.PushDownloaded(n)
+ 		}}),
+@@ -252,6 +262,10 @@
+ 		host = metadata.Domain
+ 	}
+ 	counter := atlas.VideoCounter(host, outbound)
++	trial := atlas.MatchVideo(metadata.Source.Addr, host)
++	if trial != nil && (trial.Key != outbound || metadata.Destination.Port != 443) {
++		trial = nil
++	}
+ 	monitor := atlas.Auto && outbound == "direct" && metadata.Destination.Port == 443 && host != ""
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
+@@ -259,6 +273,9 @@
+ 	started := time.Now()
+ 	trackerConn := &UDPConn{
+ 		PacketConn: bufio.NewCounterPacketConn(conn, []N.CountFunc{func(n int64) {
++			if upload.Load() == 0 && n >= 1000 && metadata.Destination.Port == 443 {
++				watchResponse(outbound, download)
++			}
+ 			if total := upload.Add(n); monitor && n >= 1200 && total >= 3600 && download.Load() == 0 && time.Since(started) >= 2*time.Second && notified.CompareAndSwap(false, true) {
+ 				atlas.Signal(host, "silent", time.Now())
+ 			}
+@@ -269,6 +286,9 @@
+ 			}
+ 			if counter != nil {
+ 				counter.Add(n)
++				if trial != nil {
++					trial.Add(n)
++				}
+ 			}
+ 			manager.PushDownloaded(n)
+ 		}}),
+@@ -288,3 +308,28 @@
+ 	manager.Join(trackerConn)
+ 	return trackerConn
+ }
++
++// Bounded first-response hints only. Atlas must verify the active path before switching.
++var pending = make(chan struct{}, 256)
++
++func watchResponse(key string, received *atomic.Int64) {
++	if len(key) < 32 || len(key) > 128 || received.Load() != 0 {
++		return
++	}
++	for _, c := range key {
++		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
++			return
++		}
++	}
++	select {
++	case pending <- struct{}{}:
++	default:
++		return
++	}
++	time.AfterFunc(2500*time.Millisecond, func() {
++		<-pending
++		if received.Load() == 0 {
++			_, _ = os.Stderr.WriteString("atlas-pending " + key + "\n")
++		}
++	})
++}

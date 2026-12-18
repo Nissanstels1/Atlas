@@ -310,3 +310,12 @@
 .at-owned-rule-fields .at-textarea{min-height:58px}
 .at-connection-related{display:grid;gap:6px}
 @container(max-width:650px){.atlas .at-flow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.atlas .at-flow-target{grid-column:1/-1;grid-row:1}.atlas .at-flow-origin{grid-column:1;grid-row:2}.atlas .at-flow-route{grid-column:2;grid-row:2}.atlas .at-flow-traffic{grid-column:1;grid-row:3}.atlas .at-flow-actions{grid-column:2;grid-row:3}}
+
+.atlas .at-auto-card.at-runtime-summary{padding:9px 12px;align-items:center;flex-wrap:wrap}
+.atlas .at-auto-card.at-runtime-summary>div{flex:1 1 235px;min-width:0;overflow-wrap:anywhere}
+.atlas .at-auto-card .at-runtime-name{font-size:15px;margin:2px 0;line-height:1.35}
+.atlas .at-auto-card.at-runtime-summary h3{margin:0 0 2px}
+.atlas .at-profile-rows .at-measurement{display:flex;flex-flow:row wrap;gap:4px;align-items:center}
+.atlas .at-profile-rows .at-measurement small{flex-basis:100%}
+.atlas .at-profile-rows .at-profile-actions{flex-flow:row wrap;gap:4px}
+.atlas .at-profile-rows .at-profile-actions button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
