@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.36.0
+on:
+  push:
+    branches: [release-036-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified036
+          echo "1593c6229490eda22e7a4b779bd74e82d735a814ec6d1e03c11c715bc4191ec2  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "ee39632aff6da90068be8b9c4b61212a5fb5e3e9dcd901485e24161136185aa5  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.36.0-beta verified036/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.36.0 beta" --notes "Тест видео через выбранный профиль, ранняя проверка зависаний и компактный экран профилей. Перед обновлением сохраните настройки."
