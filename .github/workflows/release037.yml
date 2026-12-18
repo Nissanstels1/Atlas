@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.0
+on:
+  push:
+    branches: [release-037-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified037
+          echo "a8d28daf7b1bf5457e095b1182bfa56845bff398a3bc3809030c1c49ec4789e6  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "42f46e5b40cc7396d756c65853478685dfa6c8391946f800ce8e0c44a2b413dd  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.0-beta verified037/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.0 beta" --notes "Фоновое сравнение профилей по видеофрагментам YouTube, рейтинг, лимит трафика и выбор для секции. Включает изменения 0.36.0. Перед обновлением сохраните настройки."
