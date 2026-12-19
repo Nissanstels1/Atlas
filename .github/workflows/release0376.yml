@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.6
+on:
+  push:
+    branches: [release-0376-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0376
+          echo "142a530c9f506c15b041f3401ec99f98c1acc9275cc09272b83ef6b93ae6ab88  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "f95bbd2328fda7fe449e2f09c2d13faa1e82e67b72a9afc26a55a79ccf9dbf99  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.6-beta verified0376/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.6 beta" --notes "Два резервных профиля для новых TCP-соединений, обработка одновременных сбоев и исправление VLESS при отключённом TLS. Движок 1.13.21-r11. Перед обновлением сохраните настройки."
