@@ -171,6 +171,7 @@ const root=path.resolve(__dirname,'..');
   if(!(await page.locator('#modal').innerText()).includes('nft fixture'))throw Error('nft diagnostics failed');
   await page.getByRole('button',{name:'Закрыть',exact:true}).click();
   await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Меню Atlas'}).click();
   await page.getByRole('button',{name:/Маршрутизация/}).click();
   await reveal('.at-local-file');
   await page.locator('.at-local-file').setInputFiles({name:'rules.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify({version:3,rules:[{domain:['example.org']},{port:[443]}]}))});

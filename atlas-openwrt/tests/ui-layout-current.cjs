@@ -45,7 +45,17 @@ const root=path.resolve(__dirname,'..');
   for(const width of [320,360,390,420,421,650,651,768,1024,1150,1280,1440]) {
    await page.setViewportSize({width,height:1000});
    for(const tab of ['overview','subscriptions','nodes','routing','lists','privacy','monitor','settings']) {
-    await page.evaluate(t=>app.navigate(t),tab);
+    if(width<=650){
+     const toggle=page.locator('.at-menu-toggle');
+     if(await toggle.getAttribute('aria-expanded')!=='false')throw Error('Mobile menu left open');
+     await toggle.click();
+     const index=['overview','subscriptions','nodes','routing','lists','privacy','monitor','settings'].indexOf(tab);
+     if(await page.locator('.at-nav button:visible').count()!==8)throw Error('Hidden menu entries');
+     const button=page.locator('.at-nav button').nth(index);
+     if(await button.evaluate(e=>e.scrollWidth>e.clientWidth+1))throw Error('Menu label overflow '+tab);
+     await button.click();
+     if(await page.evaluate(()=>app.tab)!==tab||await page.locator('.at-nav').isVisible())throw Error('Mobile navigation '+tab);
+    }else await page.evaluate(t=>app.navigate(t),tab);
     const check=await page.evaluate(()=>{
      const r=document.querySelector('.atlas'),box=r.getBoundingClientRect();
      const outside=Array.from(r.querySelectorAll('button,input,select,textarea')).filter(e=>{const b=e.getBoundingClientRect();return b.width>0&&(b.left<box.left-1||b.right>box.right+1)}).map(e=>e.textContent||e.getAttribute('aria-label'));
