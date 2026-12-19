@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.4
+on:
+  push:
+    branches: [release-0374-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0374
+          echo "126ca523fb2f32d6b265993b85e8542d2aeabeffd5972a9dcb10d2475378da18  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "6954d25b24786d27803e2c54589fc6d2cabf65d92348c73c8d7680f2afec8108  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.4-beta verified0374/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.4 beta" --notes "Исправлен запуск проверки обновлений, установки и других фоновых задач. Если старая версия показывает ошибку backend, используйте команду установки из README. Движок 1.13.21-r10. Перед установкой сохраните настройки."
