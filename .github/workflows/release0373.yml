@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.3
+on:
+  push:
+    branches: [release-0373-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0373
+          echo "6e2d793803464bb2cf67d707d6dc304a988345d76dd0815d6206b86b39015e0c  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "73cd3f65f9f1a03fd99a984a4fee1a76e0966ab04d6bdc48e92e6185b09af537  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.3-beta verified0373/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.3 beta" --notes "Исправлена приостановка автообхода при наличии прокси-секций для устройства или внешнего списка. Движок 1.13.21-r10. Перед установкой сохраните настройки."
