@@ -60,7 +60,7 @@ const root = path.resolve(__dirname, '..');
   await page.getByRole('button',{name:/Профили/,exact:false}).click();
   await page.getByLabel('Поиск сервера').fill('Франкфурт');
   if(await page.locator('tbody tr').count()!==1)throw Error('Search did not filter nodes');
-  await page.getByRole('button',{name:'☆ Любимый',exact:true}).click();
+  await page.getByRole('button',{name:'Любимый',exact:true}).click();
   await page.locator('tr.favorite').getByText('Любимый',{exact:true}).waitFor();
   if(await page.evaluate(()=>window.calls.some(c=>c.method==='action'&&c.args[0]==='apply')))throw Error('Profile switch restarted service');
   await page.getByRole('button',{name:/Маршрутизация/,exact:false}).click();

@@ -323,7 +323,7 @@ def decode_runtime(proxies, nodes):
     return result
 
 
-def runtime_status(nodes, running):
+def runtime_status(nodes, running, settings=None):
     if not running:
         return {'available': False, 'message': 'Движок остановлен'}
     # Read the active config, not a potentially unapplied new credential.
@@ -363,6 +363,8 @@ def runtime_status(nodes, running):
         result['measurements'] = runtime_measurements(proxies, nodes)
         add_ratings(result['measurements'])
         result['wan_down']=wan_down()
+        if settings and settings.get('favorite_profile'):
+            result['favorite_wait']=favorite_wait(settings,proxies)
         return result
     except (AtlasError, OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
         return {'available': False, 'message': 'Нет ответа от движка; выбранный узел неизвестен'}
@@ -899,11 +901,26 @@ def save_recovery(tag,record):
     atomic(path,dict(list(data.items())[-256:]))
 
 
+def favorite_wait(settings,live):
+    records=read_json(RUN/'favorite-recovery.json',{})
+    favorite=settings.get('favorite_profile')
+    if not favorite or not records:return []
+    names={'proxy':'Общий профиль'} if settings['selected']=='auto' else {}
+    names.update({'section_'+x['id']+'_control':x['name'] for x in settings['sections'] if x['enabled']})
+    rows=[]
+    for tag,name in names.items():
+        rec=records.get(tag,{})
+        key=rec.get('key','')
+        if not rec.get('due') or not key.endswith(favorite) or tag in settings.get('section_choices',{}):continue
+        if tag not in live or live[tag].get('now')==key or key not in live[tag].get('all',[]):continue
+        rows.append(dict(name=name,count=rec.get('count',0),seconds=max(0,int(rec['due']-time.monotonic()+.99))))
+    return rows
+
 def favorite_failed(tag,policy,active):
     if not active or active!=policy.get('favorite_profile'):return
     old=recovery_record(tag,policy)
     now=time.monotonic()
-    pause=300 if old.get('until',0)>now else 60
+    pause=30 if old.get('until',0)>now else 15
     save_recovery(tag,dict(key=active,url=policy['urltest_url'],due=now+pause,until=now+900,count=0))
 
 
@@ -924,11 +941,11 @@ def recovering_members(tag,members,policy,live,active,checks):
         ok=bool(delay and delay>=policy['min_ping_ms'] and
                 (not policy['max_ping_ms'] or delay<=policy['max_ping_ms']))
         record['count']=record['count']+1 if ok else 0
-        record['due']=now+(60 if ok else 300)
+        record['due']=time.monotonic()+(15 if ok else 30)
         if ok:
             sample={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'delay':delay}
             live[favorite]=dict(live.get(favorite,{}),history=[sample])
-            if record['count']>=3:
+            if record['count']>=2:
                 record.update(due=0,until=now+900)
         save_recovery(tag,record)
         if not record['due']:return members
@@ -1017,6 +1034,7 @@ def watch_favorite_failure(stop,signal=None):
     """Pre-rank local measurements. Only probe on evidence of a failure."""
     from quality import Traffic
     meter=Traffic()
+    recovery_at=0
     standby_at=time.monotonic()+60
     cursor=0
     sample_at=0
@@ -1049,6 +1067,13 @@ def watch_favorite_failure(stop,signal=None):
             if not custom_auto_policy(settings):continue
             next_attempt=now+.8
             proxies=clash_request(timeout=2).get('proxies',{})
+            if now>=recovery_at and settings.get('favorite_profile') and not events:
+                recovery_at=now+3
+                if any(not row['seconds'] for row in favorite_wait(settings,proxies)):
+                    recovery_at=now+15
+                    automatic_select_from_worker(stop)
+                    refresh=0
+                    continue
             if not plans or now>=refresh or any(proxies.get(tag,{}).get('now')!=v[0] for tag,v in plans.items()):
                 groups=automatic_groups(cached,filter_nodes(all_nodes(cached),settings),proxies)
                 plans={}
@@ -1210,7 +1235,7 @@ def commit_selection(current, wire, live, targets, defaults):
     return {'ok':True,'switched':True,'changed_groups':len(previous),'selections':targets}
 
 
-def quick_profiles(current, previous):
+def quick_profiles(current, previous, *, manual=False):
     """Only live selector changes. Never apply unrelated pending edits."""
     settings=current['settings']
     old=previous['settings']
@@ -1246,9 +1271,10 @@ def quick_profiles(current, previous):
     if favorite_change and settings['selected']=='auto' and 'proxy' not in live:
         raise AtlasError('Основная группа недоступна')
     if settings['auto_strategy'] in ('stable','smart') or any(s.get('youtube_quality') for s in settings.get('sections',[])):live=remember_auto_history(live)
+    tested=set()
     deadline=time.monotonic()+2.5
     for tag,(members,native,policy) in groups.items():
-        if tag not in changed and not favorite_change:continue
+        if tag not in changed and not favorite_change and not manual:continue
         candidate=policy['favorite_profile']
         if candidate and tag not in changed and not any(n['key']==candidate for n in members):continue
         if policy.get('site_checks') or policy.get('urltest_download_check')=='custom':
@@ -1261,7 +1287,8 @@ def quick_profiles(current, previous):
         else:
             if candidate and tag not in changed:
                 history=live.get(candidate,{}).get('history') or []
-                if not history or not fresh_auto_sample(history[-1],policy):
+                token=(candidate,policy['urltest_url'])
+                if (manual and token not in tested) or not history or not fresh_auto_sample(history[-1],policy):
                     remaining=deadline-time.monotonic()
                     if remaining<.5:raise AtlasError('Не все секции успели проверить профиль. Текущий выбор сохранён.')
                     query=urlencode({'url':policy.get('urltest_url') or settings['urltest_url'],'timeout':min(2000,int(1000*remaining)-250)})
@@ -1271,6 +1298,7 @@ def quick_profiles(current, previous):
                         delay=None
                     if type(delay) is not int or not 0<delay<=60000:
                         raise AtlasError('Профиль не ответил на проверку. Текущий выбор сохранён.')
+                    tested.add(token)
                     live[candidate]={'history':[{'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'delay':delay}]}
             key=auto_choice(members,policy,live,previous=prior)
             if not key or (candidate and tag not in changed and key!=candidate):
@@ -1278,7 +1306,15 @@ def quick_profiles(current, previous):
         targets[tag]=key
         if tag in changed or (tag=='proxy' and old['selected']!='auto'):
             defaults[tag]='policy-block' if guarded else native
-    return commit_selection(current,wire,live,targets,defaults)
+    reply=commit_selection(current,wire,live,targets,defaults)
+    if manual and favorite:
+        path=RUN/'favorite-recovery.json'
+        records=read_json(path,{})
+        cleared=[tag for tag,key in targets.items() if tag in records and key.endswith(favorite)]
+        if cleared:
+            for tag in cleared:records.pop(tag)
+            atomic(path,records)
+    return reply
 
 
 def automatic_select(current):
@@ -2919,8 +2955,9 @@ def status_update(revision,view):
     if running and view in ('overview','nodes'):
         # The controller owns live measurements. Only caller-visible fields
         # are returned, never full outbounds, endpoint credentials or headers.
-        nodes=all_nodes(state(),copy_nodes=False)
-        reply['runtime']=runtime_status(nodes,True)
+        current=state()
+        nodes=all_nodes(current,copy_nodes=False)
+        reply['runtime']=runtime_status(nodes,True,current['settings'])
         reply['auto_selection']=read_json(RUN/'auto-selection.json',{})
     return reply
 
@@ -2995,7 +3032,7 @@ def public_status():
     return {'ok': True, 'revision':revision, 'running': running, 'engine': engine_version(), 'engine_features': __import__('engine_features').capabilities(BINARY),
             'subscriptions': subscriptions, 'nodes': nodes, 'interfaces': sorted(system_interfaces()), 'settings': public_settings,
             'srs_stats': public_srs_stats(current['settings'].get('remote_lists',[])),
-            'resources':snapshot(active_config),'runtime': runtime_status(raw_nodes, running), 'eligible_count': len(eligible),
+            'resources':snapshot(active_config),'runtime': runtime_status(raw_nodes, running,current['settings']), 'eligible_count': len(eligible),
             'checks': read_json(RUN / 'checks.json', {}), 'job': active_job(),
             'applied': read_json(RUN / 'applied.json', {}), 'privacy': privacy,
             'privacy_egress': read_json(RUN / 'privacy-egress.json', {}),
@@ -3544,7 +3581,7 @@ def dispatch(method, args):
                 key=submitted['quick_favorite']
                 current['settings']=validate_settings(dict(current['settings'],favorite_profile=key,
                     selected='auto' if key else current['settings']['selected']))
-                result=quick_profiles(current,previous)
+                result=quick_profiles(current,previous,manual=True)
                 if result is not None:return result
                 atomic(STATE,current)
                 return {'ok':True,'needs_apply':True}

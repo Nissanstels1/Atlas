@@ -55,10 +55,30 @@ class Switch(unittest.TestCase):
     def favorite(self,key):
         return atlas.dispatch('save_settings',{'settings':{'quick_favorite':key}})
 
+    def test_manual_recovery(self):
+        key=self.keys[1]
+        self.favorite(key)
+        st=atlas.state()['settings']
+        for tag in ('proxy',self.tag):
+            atlas.favorite_failed(tag,st,key)
+            self.live[tag]['now']=self.keys[0]
+        self.assertEqual(len(atlas.favorite_wait(st,self.live)),2)
+        self.delay=None
+        with self.assertRaises(core.AtlasError):self.favorite(key)
+        self.assertEqual(len(atlas.favorite_wait(st,self.live)),2)
+        self.delay=111
+        self.calls.clear()
+        self.favorite(key)
+        self.assertEqual(sum('/delay?' in path for _,path in self.calls),1)
+        self.assertEqual(atlas.favorite_wait(st,self.live),[])
+        for tag in ('proxy',self.tag):
+            self.assertEqual(self.live[tag]['now'],key)
+            self.assertEqual(atlas.recovery_record(tag,st),{})
+
     def test_hot_favorite_without_full_probe_or_restart(self):
         before=atlas.CONFIG.read_bytes()
         self.assertEqual(self.favorite(self.keys[1])['changed_groups'],2)
-        self.assertEqual([x[0] for x in self.calls],['GET','PUT','PUT','GET'])
+        self.assertEqual([x[0] for x in self.calls],['GET','GET','PUT','PUT','GET'])
         self.assertEqual(self.live['proxy']['now'],self.keys[1])
         self.assertEqual(self.live[self.tag]['now'],self.keys[1])
         self.assertEqual(atlas.state()['settings']['favorite_profile'],self.keys[1])

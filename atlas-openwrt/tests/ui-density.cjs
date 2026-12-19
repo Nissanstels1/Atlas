@@ -15,12 +15,12 @@ if(defaults.status!==0)throw Error(defaults.stderr);
    window.state={...data,ok:true,running:false,engine:'fixture',subscriptions:[],nodes:[{key,name:'Сервер тест',server:'example.org',port:443,type:'vless',subscription:'Тест',eligible:true}],runtime:{available:false,measurements:{}},checks:{},job:{},privacy:{checks:[]},version:'fixture',engine_features:[]};
    state.running=true;
    state.nodes=['Senko Германия','Финляндия','Германия #2 | Hysteria2'].map((name,i)=>({...state.nodes[0],name,server:['fox.example.com','helsinki.example.org','de2.example.net'][i],subscription:'Communiti',country:i===1?'FI':'DE',key:'abc'[i].repeat(32)}));
-   state.settings.favorite_profile=state.nodes[2].key;
+   state.settings.favorite_profile=state.nodes[2].key;state.settings.favorite_order=[state.nodes[1].key];
    state.runtime={available:true,selected:state.nodes[1].key,measurements:Object.fromEntries(state.nodes.map((n,i)=>[n.key,{checked_at:new Date().toISOString(),latency_ms:[106,79,115][i],ok:true,samples:3,rating:[75,92,81][i]}]))};
    const rpc={declare:({method})=>(...args)=>{if(method==='status')return Promise.resolve(structuredClone(state));if(method==='action')window.applied=true;
      if(method==='save_settings'){
        if('quick_favorite' in args[0]){window.quick=true;state.settings.favorite_profile=args[0].quick_favorite;return Promise.resolve({ok:true,switched:true});}
-       state.settings=args[0];
+       Object.assign(state.settings,args[0]);
      }return Promise.resolve({ok:true});}};
    const E=(tag,attrs,children)=>{const e=document.createElement(tag);Object.entries(attrs||{}).forEach(([k,v])=>{if(typeof v==='function')e.addEventListener(k,v);else if(v!=null){if(k in e&&['value','checked','disabled','selected'].includes(k))e[k]=v;else e.setAttribute(k,String(v));}});const add=c=>{if(Array.isArray(c))c.forEach(add);else if(c!=null)e.append(c instanceof Node?c:document.createTextNode(String(c)));};add(children);return e;};
    const ui={showModal:(title,content)=>document.querySelector('#modal').replaceChildren(E('h2',{},title),...content),hideModal:()=>document.querySelector('#modal').replaceChildren(),addNotification(){}};
@@ -35,6 +35,19 @@ if(defaults.status!==0)throw Error(defaults.stderr);
    if(metrics[1]>metrics[0]+1 || metrics[2]>(metrics[0]>530?94:165))throw Error('profile size');
    if(process.env.ATLAS_PREVIEW && [390,760,1440].includes(width))await box.screenshot({path:'../profiles-'+width+'.png'});
   }
+  const stars=page.locator('.at-priority-star');
+  const first=page.locator('.at-profile-rows tbody tr').first();
+  if(!await first.evaluate(e=>e.classList.contains('favorite'))||await stars.nth(1).getAttribute('aria-pressed')!=='true')throw Error('priority order');
+  await stars.nth(2).click();
+  await page.waitForFunction(()=>state.settings.favorite_order.length===2 && !app.switchingProfile,null,{timeout:2500});
+  await stars.nth(1).click();
+  await page.waitForFunction(()=>state.settings.favorite_order.join('')==='a'.repeat(32) && !app.switchingProfile,null,{timeout:2500});
+  if(!await first.evaluate(e=>e.classList.contains('favorite'))||await stars.nth(1).getAttribute('aria-pressed')!=='true')throw Error('star removal');
+  await page.locator('.at-profile-sort').selectOption('ping');
+  if(!(await first.innerText()).includes('Финляндия'))throw Error('explicit ping sort');
+  await page.evaluate(()=>{state.settings.favorite_order=Array.from({length:16},(_,i)=>String(i).padStart(32,'0'));return app.reload()});
+  await stars.first().click();
+  if(await page.evaluate(()=>state.settings.favorite_order.length!==16))throw Error('limit');
   if(errors.length)throw Error(errors.join(' '));
   console.log('PASS profile heights');
  }finally{await browser.close();}

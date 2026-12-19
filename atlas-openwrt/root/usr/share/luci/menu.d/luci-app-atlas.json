@@ -4,7 +4,7 @@
     "order": 30,
     "action": {
       "type": "view",
-      "path": "atlas/overview_ca979f48"
+      "path": "atlas/overview_e81f00b3"
     },
     "depends": {
       "acl": [

@@ -41,7 +41,7 @@ class FavoriteSelection(unittest.TestCase):
   current,nodes,keys,proxies=self.setup_nodes()
   proxies['proxy']={'now':keys[0]};proxies[keys[0]]['history']=[]
   stop=mock.Mock();stop.wait.side_effect=[False,True]
-  with tempfile.TemporaryDirectory() as directory,mock.patch.object(atlas,'RUN',Path(directory)),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'clash_request',return_value={'proxies':proxies}),mock.patch.object(atlas,'automatic_select_from_worker') as select:
+  with tempfile.TemporaryDirectory() as directory,mock.patch.object(atlas,'RUN',Path(directory)),mock.patch.object(atlas,'STATE',Path(directory)/'state.json'),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'clash_request',return_value={'proxies':proxies}),mock.patch.object(atlas,'automatic_select_from_worker') as select:
    atlas.watch_favorite_failure(stop)
   select.assert_called_once_with(stop)
   self.assertEqual(stop.wait.call_args_list,[mock.call(5),mock.call(5)])
@@ -49,7 +49,7 @@ class FavoriteSelection(unittest.TestCase):
   current,nodes,keys,proxies=self.setup_nodes()
   stop=mock.Mock();stop.wait.return_value=False
   outcomes=[{'groups':[{'ok':True,'blocked':True}]},{'groups':[{'ok':True,'blocked':False}]}]
-  with tempfile.TemporaryDirectory() as directory,mock.patch.object(atlas,'RUN',Path(directory)),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'automatic_select_from_worker',side_effect=outcomes) as select:
+  with tempfile.TemporaryDirectory() as directory,mock.patch.object(atlas,'RUN',Path(directory)),mock.patch.object(atlas,'STATE',Path(directory)/'state.json'),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'automatic_select_from_worker',side_effect=outcomes) as select:
    atlas.bootstrap_auto_selection(stop)
   self.assertEqual(select.call_count,2)
  def test_active_member_checked_before_any_switch(self):
@@ -71,23 +71,34 @@ class FavoriteSelection(unittest.TestCase):
     self.assertEqual(bool(switches),outcome=='failed')
     if outcome=='failed':self.assertEqual(result['selected'],keys[1])
     else:self.assertEqual(result['selected'],keys[0])
+ def test_recovery_deadline_independent_of_full_round(self):
+  current,nodes,keys,proxies=self.setup_nodes()
+  settings=current['settings']
+  settings['auto_interval_seconds']=1800
+  proxies['proxy']={'now':keys[1],'all':keys}
+  with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas,'STATE',Path(d)/'state'),mock.patch.object(atlas,'state',return_value=current),mock.patch.object(atlas,'clash_request',return_value={'proxies':proxies}),mock.patch.object(atlas,'automatic_select_from_worker') as select:
+   atlas.save_recovery('proxy',dict(key=keys[0],url=settings['urltest_url'],due=time.monotonic()-1,count=1))
+   stop=mock.Mock();stop.wait.side_effect=[False,True]
+   atlas.watch_favorite_failure(stop)
+   select.assert_called_once_with(stop)
+
  def test_recovery_streak_and_backoff(self):
   current,nodes,keys,live=self.setup_nodes()
   settings=current['settings']
-  with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas.time,'monotonic') as clock,mock.patch.object(atlas,'reserve_check',side_effect=[50,False,60,55,80]) as check:
+  with tempfile.TemporaryDirectory() as d,mock.patch.object(atlas,'RUN',Path(d)),mock.patch.object(atlas.time,'monotonic') as clock,mock.patch.object(atlas,'reserve_check',side_effect=[50,False,60,55]) as check:
    clock.return_value=100
    atlas.favorite_failed('proxy',settings,keys[0])
    def allowed(now):
     clock.return_value=now
     return nodes[0] in atlas.recovering_members('proxy',nodes,settings,live,keys[1],{})
-   for now in (100,159,160,160,161,219):self.assertFalse(allowed(now))
+   for now in (100,114,115,115,116,129):self.assertFalse(allowed(now))
    self.assertEqual(check.call_count,1)
-   for now in (220,519,520,580,639):self.assertFalse(allowed(now))
-   self.assertTrue(allowed(640))
-   self.assertEqual(check.call_count,5)
+   for now in (130,159,160,174):self.assertFalse(allowed(now))
+   self.assertTrue(allowed(175))
+   self.assertEqual(check.call_count,4)
    atlas.favorite_failed('proxy',settings,keys[0])
-   self.assertFalse(allowed(939))
-   self.assertEqual(check.call_count,5)
+   self.assertFalse(allowed(204))
+   self.assertEqual(check.call_count,4)
    self.assertEqual(atlas.recovering_members('other',nodes,settings,live,keys[1],{}),nodes)
  def test_shared_recovery_probe_and_no_early_return(self):
   current,nodes,keys,live=self.setup_nodes()

@@ -72,7 +72,7 @@ class FavoriteNative(unittest.TestCase):
        self.assertEqual(atlas.automatic_select(current)['selected'],keys[0])
        # Same Atlas Engine process, with loopback-only test routes and URLs.
        def isolated_config(state):
-        candidate=core.make_config(state)
+        with mock.patch.object(engine_features,'capabilities',return_value=engine_features.capabilities(binary)):candidate=core.make_config(state)
         candidate['route']=cfg['route']
         next(x for x in candidate['outbounds'] if x['tag']=='auto').update(url=group['url'],interval='1s',idle_timeout='60s')
         return candidate
@@ -102,11 +102,11 @@ class FavoriteNative(unittest.TestCase):
        wait(lambda p:bool(p.get(keys[0],{}).get('history')))
        self.assertEqual(atlas.automatic_select(current)['selected'],keys[1])
        # Advance only the recovery deadline. Each poll still needs a new check.
-       for i in range(3):
+       for i in range(2):
         record=atlas.recovery_record('proxy',current['settings'])
         record['due']=time.monotonic()-.01
         atlas.save_recovery('proxy',record)
-        self.assertEqual(atlas.automatic_select(current)['selected'],keys[0] if i==2 else keys[1])
+        self.assertEqual(atlas.automatic_select(current)['selected'],keys[0] if i==1 else keys[1])
        self.assertIsNone(process.poll())
      finally:process.terminate();process.wait(timeout=10)
   finally:
