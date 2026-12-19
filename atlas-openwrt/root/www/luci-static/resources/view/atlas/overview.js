@@ -414,6 +414,7 @@ function ytWatch(self){
         if(active)self.ytTimer=setTimeout(function(){self.ytTimer=null;ytWatch(self);},8000);
     }).finally(function(){self.ytLoading=false;});
 }
+var ytErrors={busy:'Движок занят',login:'Требуется вход',unavailable:'Видео недоступно',format:'Нет открытого потока',player:'Нет ответа проигрывателя',cdn:'Видео не загрузилось',partial:'Загрузка прервалась',denied:'YouTube отказал в доступе',limit:'Лимит запросов YouTube',different:'Сменился формат',timeout:'Время ожидания истекло'};
 function ytBatchDialog(self){
     var url=node('input','at-input',[],{type:'url','aria-label':'Ролик для сравнения',placeholder:'Ссылка YouTube'});
     url.value=self.batchUrl||'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
@@ -427,7 +428,7 @@ function ytBatchDialog(self){
     var status=node('p','at-footnote',[],{role:'status'}), list=node('div','at-content'),message=node('p','at-inline-error');
     var stages=['Доступность','Скорость','Проверка лидеров'];
     var reasons={busy:'Движок занят другими проверками',done:'Готово',interrupted:'Проверка прервана',cancel:'Остановлено',budget:'Достигнут лимит видео',changed:'Настройки изменились',wan:'Нет интернета',limit:'YouTube ограничил запросы'};
-    var errors={busy:'Движок занят',login:'Требуется вход',unavailable:'Видео недоступно',format:'Нет открытого потока',player:'Нет ответа проигрывателя',cdn:'Видео не загрузилось',partial:'Загрузка прервалась',denied:'YouTube отказал в доступе',limit:'Лимит запросов YouTube',different:'Сменился формат',timeout:'Время ожидания истекло'};
+
     var start=self.button('Начать в фоне',function(){
         var safe=atlasVideoLink(url.value);
         if(!safe){message.textContent='Укажите ссылку на открытый ролик YouTube.';return;}
@@ -453,7 +454,7 @@ function ytBatchDialog(self){
         var names={};self.data.nodes.forEach(function(n){names[n.key]=n.name+' · '+n.subscription;});
         function line(k,i){
             var v=rows[k];
-            return node('div','at-yt-line',[node('strong','',label((v.tests>=2?(i+1)+'. ':'')+(names[k]||'Удалён'))),node('span','',label(v.error?errors[v.error]||'Без результата':v.tests===1?'Доступен':v.score+'/100 · '+v.rate+' Мбит/с · первый ответ '+v.first+' мс'+(v.tests===3?' · проверен повторно':'')))]);
+            return node('div','at-yt-line',[node('strong','',label((v.tests>=2?(i+1)+'. ':'')+(names[k]||'Удалён'))),node('span','',label(v.error?ytErrors[v.error]||'Без результата':v.tests===1?'Доступен':v.score+'/100 · '+v.rate+' Мбит/с · первый ответ '+v.first+' мс'+(v.tests===3?' · проверен повторно':'')))]);
         }
         var shown=keys.slice(0,10).map(line);
         var rest=keys.slice(10).concat(Object.keys(rows).filter(function(k){return !Number.isFinite(rows[k].score);}));
@@ -484,50 +485,35 @@ function videoRate(self,n){
 }
 function atlasVideoDialog(self,n){
     var url=node('input','at-input',[],{placeholder:'https://youtu.be/…',type:'url','aria-label':'Ссылка YouTube'});
-    var device=node('input','at-input',[],{placeholder:'Локальный IP этого устройства',list:'at-test-devices','aria-label':'IP устройства'});
-    var devices=node('datalist','',[],{id:'at-test-devices'}), output=node('p','at-footnote');
-    var token='', timer, closed=false, pending=false;
-    device.value=self.videoDevice||'';url.value=self.videoUrl||'';
-    result(api.insights('devices','')).then(function(v){(v.devices||[]).forEach(function(ip){devices.appendChild(node('option','',label(ip),{value:ip}));});}).catch(function(){});
-    function stop(){
-        clearTimeout(timer);
-        if(token)result(api.insights('yt-stop',token)).catch(function(){});
-        token='';pending=false;start.disabled=false;
-    }
-    function fail(e){stop();output.textContent=e.message||'Ошибка замера';}
-    function sample(){
-        if(closed||!output.isConnected){stop();return;}
-        result(api.insights('yt-read',token)).then(function(v){
-            if(closed||!output.isConnected){stop();return;}
-            var done=v.ms>=30000, rate=v.bytes*8/Math.max(1,v.ms)/1000;
-            output.textContent=(done?'Готово':Math.floor(v.ms/1000)+' из 30 с')+' · '+(v.bytes?bytes(v.bytes)+' · в среднем '+rate.toFixed(2)+' Мбит/с · пик '+(v.peak*8/1e6).toFixed(2)+' Мбит/с':done?'Нет новых видеоданных. Проверьте IP и правила секции. Повторите с другим роликом.':'Ждём данные видео…');
-            if(!done){timer=setTimeout(sample,1500);return;}
-            self.videoRates=self.videoRates||{};
-            if(v.bytes>=131072)self.videoRates[n.key]={rate:rate,at:Date.now()};
-            else {delete self.videoRates[n.key];if(v.bytes)output.textContent+=' · мало данных для сравнения';}
-            if(self.updateNodeTable)self.updateNodeTable();
-            stop();
-        }).catch(fail);
-    }
+    var output=node('p','at-footnote',[],{role:'status'});
+    url.value=self.videoUrl||'';
     var start=self.button('Начать тест',function(){
-        if(pending)return;
-        var safe=atlasVideoLink(url.value), ip=device.value.trim();
-        if(!ip||!safe){output.textContent='Укажите IP и HTTPS-ссылку на ролик YouTube.';return;}
-        var tab=window.open('about:blank','_blank');
-        if(!tab){output.textContent='Разрешите новую вкладку для LuCI.';return;}
-        tab.opener=null;pending=true;start.disabled=true;output.textContent='Подготовка…';
-        return result(api.insights('yt-start',n.key+'|'+ip)).then(function(v){
-            token=v.token;
-            if(closed||!output.isConnected){tab.close();stop();return;}
-            self.videoDevice=ip;self.videoUrl=safe;
-            tab.location.replace(safe);sample();
-        }).catch(function(e){tab.close();fail(e);});
+        if(self.videoTesting){output.textContent='Дождитесь окончания текущей проверки.';return;}
+        var safe=atlasVideoLink(url.value);
+        if(!safe){output.textContent='Укажите ссылку на ролик YouTube.';return;}
+        self.videoUrl=safe;
+        self.videoTesting=true;
+        start.disabled=url.disabled=true;
+        output.textContent='Загружаем фрагмент через выбранный профиль…';
+        self.videoRates=self.videoRates||{};
+        delete self.videoRates[n.key];
+        return result(api.insights('yt-single',n.key+'|'+safe.split('v=')[1])).then(function(v){
+            if(v.issue||!Number.isFinite(v.rate)||v.rate<=0){
+                output.textContent=(ytErrors[v.issue]||'Скорость не измерена')+(['format','denied','unavailable','login'].includes(v.issue)?'. Попробуйте другой открытый ролик.':'.');
+                return;
+            }
+            self.videoRates[n.key]={rate:v.rate,at:Date.now()};
+            output.textContent=v.rate.toFixed(2)+' Мбит/с · первый ответ '+v.first+' мс';
+        }).catch(function(e){output.textContent=e.message||'Ошибка замера';}).finally(function(){
+            self.videoTesting=false;
+            start.disabled=url.disabled=false;
+            if(self.updateNodeTable)self.updateNodeTable();
+        });
     },'primary');
+    if(self.videoTesting)output.textContent='Идёт проверка. Результат появится в списке профилей.';
     ui.showModal('YouTube · '+n.name,[
-        node('p','at-footnote',label('Выберите IP этого устройства. Закройте другие ролики. В новой вкладке включите видео на 30 секунд. Для сравнения задайте одинаковое качество.')),
-        device,devices,url,output,
-        node('details','',[node('summary','',label('Как измеряется скорость')),node('p','at-footnote',label('Только новые подключения googlevideo.com этого IP через разрешённый профиль. Прямые правила сохраняются. Среднее включает ожидание и паузы буфера. Открытые потоки могут остаться на профиле до закрытия вкладки. Результат хранится 30 минут на этой странице.'))]),
-        node('div','at-actions',[start,self.button('Закрыть',function(){closed=true;stop();ui.hideModal();},'ghost')])]);
+        node('p','at-footnote',label('Роутер загрузит 1 МиБ видео через этот профиль. Открывать ролик не нужно.')),
+        url,output,node('div','at-actions',[start,self.button('Закрыть',function(){ui.hideModal();},'at-video-close')])]);
 }
 function atlasRating(self,n,live) {
     var q=live.detail||{},rows=[
@@ -642,7 +628,7 @@ return view.extend({
                 if (self.tab !== 'routing' && self.tab !== 'settings') self.draw();
             });
         }, 4);
-        return node('div', '', [atlasElement('link', { rel: 'stylesheet', href: L.resource('atlas/atlas.css') + '?v=compact-layout-0371' }), this.root]);
+        return node('div', '', [atlasElement('link', { rel: 'stylesheet', href: L.resource('atlas/atlas.css') + '?v=luci-0372' }), this.root]);
     },
     busy: function() { return this.offline || ['queued', 'running'].indexOf((this.data.job || {}).status) >= 0; },
     button: function(title, callback, kind, disabled) {
@@ -753,7 +739,7 @@ return view.extend({
         ]);
         var title = navigation.filter(function(n) { return n[0] === self.tab; })[0][2];
         var content = node('main', 'at-main', [
-            node('header', 'at-topbar', [node('div', '', [node('h1', '', label(title))]),self.tab==='routing' ? self.button('Создать секцию по вопросам',function(){self.setupWizard();},'primary at-wizard-launch',self.busy()) : label('')]),
+            node('div', 'at-topbar', [node('div', '', [node('h1', '', label(title))]),self.tab==='routing' ? self.button('Создать секцию по вопросам',function(){self.setupWizard();},'primary at-wizard-launch',self.busy()) : label('')]),
             self.readonly ? node('div', 'at-notice', label('Режим чтения: изменения доступны администратору.')) : label(''),
             self.offline ? node('div', 'at-notice error', label('Нет связи с роутером. Показаны последние полученные данные.')) : label(''),
             !d.engine ? node('div', 'at-notice error', label('sing-box не найден. Установите движок версии 1.12 или новее.')) : label(''),

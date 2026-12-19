@@ -461,3 +461,7 @@
 .atlas .at-route-branches>div{min-width:0;overflow-wrap:anywhere}
 .atlas .at-route-visual small{font-size:11px;line-height:1.35;margin-top:3px;overflow-wrap:anywhere}
 @container(max-width:365px){.atlas .at-route-visual{grid-template-columns:1fr 1fr}.atlas .at-route-line{display:none}.atlas .at-route-step{align-items:flex-start}}
+
+.atlas{isolation:isolate}
+.at-btn.at-video-close{background:#293245;color:#fff;border-color:#68748b}
+.at-btn.at-video-close:hover{background:#394763}

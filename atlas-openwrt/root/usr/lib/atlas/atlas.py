@@ -3098,6 +3098,20 @@ def dispatch(method, args):
         return runtime_monitor()
     if method=='insights':
         kind=args.get('kind')
+        if kind=='yt-single':
+            value=args.get('key')
+            if not isinstance(value,str) or not re.fullmatch(r'[a-f0-9]{32}[|][A-Za-z0-9_-]{11}',value):
+                raise AtlasError('Проверьте профиль и ссылку YouTube')
+            key,vid=value.split('|')
+            with named_lock('yt-worker.lock'):
+                if not any(n['key']==key for n in selection_nodes(state(),validated=True)):
+                    raise AtlasError('Профиль исключён фильтром')
+                if key not in clash_request().get('proxies',{}):
+                    raise AtlasError('Профиль отсутствует в работающем движке')
+                sample=clash_request('GET','/proxies/'+key+'/youtube?id='+vid+'&kib=1024',timeout=13)
+                if sample.get('error') or sample.get('received')!=1048576 or not all(type(sample.get(k))==int and sample[k]>0 for k in ('transfer','first','itag')):
+                    return dict(ok=True,issue=sample.get('error') or 'partial')
+                return dict(ok=True,rate=round(1048576*8/sample['transfer']/1000,2),first=sample['first'])
         if kind in ('yt-batch','yt-status','yt-cancel'):
             import video_batch
             return video_batch.rpc(sys.modules[__name__],kind,args.get('key'))
