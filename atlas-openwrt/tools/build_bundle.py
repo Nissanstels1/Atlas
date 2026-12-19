@@ -13,8 +13,8 @@ def obsolete_assets():
 def bundle(arch,kind):
     cpu='aarch64_generic' if arch=='aarch64' else arch
     manager='opkg' if kind=='ipk' else 'apk'
-    app='luci-app-atlas_0.37.5-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.37.5-r1.apk'
-    engine='atlas-engine_1.13.21-10_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r10'+('_'+cpu if arch=='aarch64' else '')+'.apk'
+    app='luci-app-atlas_0.37.6-1_all.ipk' if kind=='ipk' else 'luci-app-atlas-0.37.6-r1.apk'
+    engine='atlas-engine_1.13.21-11_'+cpu+'.ipk' if kind=='ipk' else 'atlas-engine-1.13.21-r11'+('_'+cpu if arch=='aarch64' else '')+'.apk'
     data=io.BytesIO()
     with tarfile.open(fileobj=data,mode='w') as archive:
         for name in (app,engine):
@@ -63,7 +63,7 @@ PYASSET
 i=0
 while [ "$i" -lt 30 ]; do
     if [ "$(ubus list atlas 2>/dev/null || true)" = atlas ]; then
-        echo 'Atlas 0.37.5 installed. Open LuCI and apply settings.'
+        echo 'Atlas 0.37.6 installed. Open LuCI and apply settings.'
         exit 0
     fi
     i=$((i+1))
@@ -75,7 +75,7 @@ exit 1
     install='case "${1:-}" in --rollback) set -- --force-downgrade ;; --managed) set -- ;; *) opkg update; set -- luci ;; esac\nopkg install "$@" "$dir"/@ENGINE@ "$dir"/@APP@' if kind=='ipk' else 'case "${1:-}" in --rollback|--managed) set -- --no-network ;; *) apk update; apk add luci; set -- ;; esac\napk add "$@" --allow-untrusted "$dir"/@ENGINE@ "$dir"/@APP@'
     head=head.replace('@CLEAN@',repr(obsolete_assets())).replace('@INSTALL@',install).replace('@ENGINE@',engine).replace('@APP@',app).replace('@SHA@',sha(raw)).replace('@MANAGER@',manager).replace('@ARCH@',arch)
     head=head.replace('@LINE@',str(head.count('\n')+1))
-    path=dist/('Atlas-0.37.5-'+arch+'-'+manager+'.run')
+    path=dist/('Atlas-0.37.6-'+arch+'-'+manager+'.run')
     path.write_bytes(head.encode()+raw)
     return path
 
@@ -98,7 +98,7 @@ case "$platform" in
 esac
 pkg=$(mktemp /tmp/atlas-installer.XXXXXX)
 trap 'rm -f "$pkg"' EXIT HUP INT TERM
-wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.37.5-beta/Atlas-0.37.5-$platform.run"
+wget -O "$pkg" "https://github.com/Nissanstels1/Atlas/releases/download/v0.37.6-beta/Atlas-0.37.6-$platform.run"
 [ "$(sha256sum "$pkg" | awk '{print $1}')" = "$hash" ] || { echo 'Installer checksum mismatch'; exit 1; }
 sh "$pkg"
 """

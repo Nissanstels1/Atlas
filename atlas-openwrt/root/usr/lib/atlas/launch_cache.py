@@ -105,6 +105,8 @@ def wire_request(config, path, body):
         path = '/proxies/' + quote(mapping.get(unquote(name), unquote(name)), safe='') + (question + query if question else '') + (separator + tail if separator else '')
     if isinstance(body, dict) and isinstance(body.get('name'), str):
         body = dict(body, name=mapping.get(body['name'], body['name']))
+        if path.endswith('/standby') and isinstance(body.get('standby'),list):
+            body=dict(body,standby=[mapping.get(key,key) for key in body['standby']])
         group_tag = unquote(path[len('/proxies/'):]) if path.startswith('/proxies/') and '/' not in path[len('/proxies/'):] else None
         for group, automatic in managed_groups(config):
             if group['tag'] == group_tag and body['name'] == automatic and automatic not in group['outbounds']:

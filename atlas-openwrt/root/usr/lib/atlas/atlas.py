@@ -852,6 +852,13 @@ class ReserveSignal:
             if len(self.events)<32:self.events.add(key)
             self.wake.set()
 
+    def defer(self,events,plans,groups,retry):
+        with self.lock:
+            for tag,(key,_) in plans.items():
+                if key in events and (key,groups[tag][2]['urltest_url']) not in retry and len(self.events)<32:
+                    self.events.add(key)
+            if self.events:self.wake.set()
+
     def take(self):
         with self.lock:
             result=self.events
@@ -955,26 +962,40 @@ def recovering_members(tag,members,policy,live,active,checks):
 def try_reserve(current,groups,plans,active,url,stop,observed=None):
     # Confirm the failure first. Missing history and controller errors are
     # inconclusive, and must never alone trigger a switch.
-    if wan_down() or reserve_check(active,url) is not False or wan_down():return True
+    if wan_down() or stop.is_set():return True
     from concurrent.futures import ThreadPoolExecutor
     pool=ThreadPoolExecutor(max_workers=2)
     try:
-        return race_reserves(pool,current,groups,plans,active,url,stop,observed)
+        # Revalidate both in parallel: even a recent success may now be offline.
+        checked={}
+        for tag,(previous,choices) in plans.items():
+            policy=groups[tag][2]
+            if previous!=active or policy['urltest_url']!=url or not choices or not policy.get('warm_reserve'):continue
+            for key in choices[:2]:
+                if key!=active and key not in checked:
+                    checked[key]=pool.submit(reserve_check,key,url)
+            break
+        if reserve_check(active,url) is not False or stop.is_set() or wan_down():return True
+        return race_reserves(pool,current,groups,plans,active,url,stop,observed,checked)
     finally:
         pool.shutdown(wait=False,cancel_futures=True)
 
 
-def race_reserves(pool,current,groups,plans,active,url,stop,observed):
+def race_reserves(pool,current,groups,plans,active,url,stop,observed,checked):
     from concurrent.futures import as_completed
-    checked={}
+    winners={}
     observed=observed or {}
     missing=active in observed and not observed[active].get('history')
     for tag,(members,native,policy) in groups.items():
         previous,choices=plans.get(tag,(None,[]))
         if previous!=active or policy['urltest_url']!=url:continue
+        pair=(tuple(choices[:2]),policy["min_ping_ms"],policy["max_ping_ms"])
         def results():
+            if pair in winners:
+                yield winners[pair]
             jobs={}
             for key in choices[:2]:
+                if pair in winners and key==winners[pair][0]:continue
                 if stop.is_set():return
                 if key not in checked:
                     if len(checked)>=4:continue
@@ -986,7 +1007,8 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed):
                             checked[key]=sample['delay']
                     if key not in checked:checked[key]=pool.submit(reserve_check,key,url)
                 value=checked[key]
-                if hasattr(value,'result'):jobs[value]=key
+                if hasattr(value,'result') and value.done():yield key,value.result()
+                elif hasattr(value,'result'):jobs[value]=key
                 else:yield key,value
             for future in as_completed(jobs):
                 yield jobs[future],future.result()
@@ -1006,6 +1028,7 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed):
                 favorite_failed(tag,policy,active)
                 clash_request('PUT','/proxies/'+tag,{'name':key})
                 if clash_request().get('proxies',{}).get(tag,{}).get('now')!=key:return False
+            winners[pair]=(key,delay)
             break
         else:return False
     return True
@@ -1022,21 +1045,48 @@ def standby_candidates(plans,groups,live):
     for tag,(_,choices) in plans.items():
         policy=groups[tag][2]
         if not choices or not policy.get('warm_reserve'):continue
-        key=choices[0]
-        if key in active or key not in live or key not in (live.get(tag,{}).get('all') or []):continue
-        history=live[key].get('history') or []
-        if history and ready_sample(history[-1],policy,50):continue
-        token=(key,policy['urltest_url'])
-        if token not in pending:pending.append(token)
+        for key in choices[:2]:
+            if key in active or key not in live or key not in (live.get(tag,{}).get('all') or []):continue
+            history=live[key].get('history') or []
+            if history and ready_sample(history[-1],policy,40):continue
+            token=(key,policy['urltest_url'])
+            if token not in pending:pending.append(token)
     return pending
+
+def sync_standby(plans,groups,live,sent,now):
+    # Plans expire in the engine even if this worker exits unexpectedly.
+    wanted={}
+    for tag,(active,choices) in plans.items():
+        selector=live.get(tag,{})
+        policy=groups[tag][2]
+        if not selector.get('atlas_standby') or not policy.get('warm_reserve') or selector.get('now')!=active:continue
+        ready=[]
+        for key in choices[:2]:
+            history=live.get(key,{}).get('history') or []
+            if key!=active and key in selector.get('all',[]) and history and ready_sample(history[-1],policy):
+                ready.append(key)
+        if ready:wanted[tag]=(active,tuple(ready))
+    for tag in list(sent):
+        if tag not in wanted:wanted[tag]=('',())
+    for tag,(active,keys) in wanted.items():
+        if sent.get(tag,())[:2]==(active,keys) and now<sent[tag][2]:continue
+        try:
+            clash_request('PUT','/proxies/'+tag+'/standby',{'name':active,'standby':list(keys)},timeout=.4)
+        except (AtlasError,OSError,http.client.HTTPException):
+            if not keys:sent.pop(tag,None)
+            continue
+        if keys:sent[tag]=(active,keys,now+15)
+        else:sent.pop(tag,None)
+
 
 def watch_favorite_failure(stop,signal=None):
     """Pre-rank local measurements. Only probe on evidence of a failure."""
     from quality import Traffic
     meter=Traffic()
     recovery_at=0
-    standby_at=time.monotonic()+60
-    cursor=0
+    standby_at=0
+    last_probe={}
+    sent={}
     sample_at=0
     cached=None;stamp=None;plans={};refresh=0;retry={};next_attempt=0
     while True:
@@ -1064,7 +1114,9 @@ def watch_favorite_failure(stop,signal=None):
                         if rates:atomic(RUN/'traffic-quality.json',rates)
                         else:(RUN/'traffic-quality.json').unlink(missing_ok=True)
                 except (AtlasError,OSError,ValueError,TypeError,AttributeError,http.client.HTTPException):pass
-            if not custom_auto_policy(settings):continue
+            if not custom_auto_policy(settings):
+                if sent:sync_standby({},{},{},sent,now)
+                continue
             next_attempt=now+.8
             proxies=clash_request(timeout=2).get('proxies',{})
             if now>=recovery_at and settings.get('favorite_profile') and not events:
@@ -1091,6 +1143,7 @@ def watch_favorite_failure(stop,signal=None):
                 if key in retry or active not in proxies:continue
                 if active not in events and proxies[active].get('history'):continue
                 retry[key]=now+10
+                if signal and events:signal.defer(events,plans,groups,retry)
                 if not choices:
                     if wan_down() or reserve_check(*key) is not False:continue
                     automatic_select_from_worker(stop)
@@ -1099,12 +1152,15 @@ def watch_favorite_failure(stop,signal=None):
                 refresh=0
                 break
             else:
+                if not events and not stop.is_set():sync_standby(plans,groups,proxies,sent,now)
                 if settings.get('warm_reserve') and not events and now>=standby_at:
-                    standby_at=now+60
+                    standby_at=now+20
                     pending=standby_candidates(plans,groups,proxies)
-                    if pending and not stop.is_set():
-                        token=pending[cursor%len(pending)]
-                        cursor+=1
+                    # Bound background work across all groups, even with many sections.
+                    last_probe={token:last_probe[token] for token in pending if token in last_probe}
+                    for token in sorted(pending,key=lambda t:last_probe.get(t,-1))[:2]:
+                        if stop.is_set():break
+                        last_probe[token]=now
                         threading.Thread(target=reserve_check,args=token,daemon=True).start()
         except (AtlasError,OSError,ValueError,TypeError,KeyError,http.client.HTTPException,subprocess.SubprocessError):
             next_attempt=time.monotonic()+2

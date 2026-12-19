@@ -1,0 +1,884 @@
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -31,6 +31,19 @@
+ 		r.Get("/delay", getProxyDelay(server))
+ 		r.Get("/download", getProxyDownload(server))
+ 		r.Get("/youtube", getYouTube(server))
++		r.Put("/standby", func(w http.ResponseWriter, r *http.Request) {
++			var req struct {
++				Name    string
++				Standby []string
++			}
++			s, ok := r.Context().Value(CtxKeyProxy).(*group.Selector)
++			if !ok || render.DecodeJSON(http.MaxBytesReader(w, r.Body, 2048), &req) != nil || !s.SetStandby(req.Name, req.Standby) {
++				render.Status(r, http.StatusBadRequest)
++				render.JSON(w, r, ErrBadRequest)
++				return
++			}
++			render.NoContent(w, r)
++		})
+ 		r.Put("/", updateProxy)
+ 	})
+ 	return r
+@@ -71,6 +84,9 @@
+ 	}
+ 	info.Put("type", clashType)
+ 	info.Put("name", detour.Tag())
++	if _, ok := detour.(*group.Selector); ok {
++		info.Put("atlas_standby", true)
++	}
+ 	info.Put("udp", common.Contains(detour.Network(), N.NetworkUDP))
+ 	delayHistory := server.urlTestHistory.LoadURLTestHistory(adapter.OutboundTag(detour))
+ 	if delayHistory != nil {
+--- a/protocol/group/selector.go
++++ b/protocol/group/selector.go
+@@ -3,6 +3,8 @@
+ import (
+ 	"context"
+ 	"net"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -31,6 +33,8 @@
+ )
+ 
+ type Selector struct {
++	atlas   atomic.Pointer[atlasPlan]
++	atlasMu sync.Mutex
+ 	outbound.Adapter
+ 	ctx                          context.Context
+ 	outbound                     adapter.OutboundManager
+@@ -124,7 +128,11 @@
+ 	if !loaded {
+ 		return false
+ 	}
+-	if s.selected.Swap(detour) == detour {
++	s.atlasMu.Lock()
++	s.atlas.Store(nil)
++	previous := s.selected.Swap(detour)
++	s.atlasMu.Unlock()
++	if previous == detour {
+ 		return true
+ 	}
+ 	if s.Tag() != "" {
+@@ -162,7 +170,11 @@
+ 	if outboundHandler, isHandler := selected.(adapter.ConnectionHandlerEx); isHandler {
+ 		outboundHandler.NewConnectionEx(ctx, conn, metadata, onClose)
+ 	} else {
+-		s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
++		if p := s.atlas.Load(); p != nil && p.primary == selected && time.Now().Before(p.until) {
++			s.connection.NewConnection(ctx, atlasDialer{selected, s, p}, conn, metadata, onClose)
++		} else {
++			s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
++		}
+ 	}
+ }
+ 
+--- a/protocol/group/urltest_download_test.go
++++ b/protocol/group/urltest_download_test.go
+@@ -122,12 +122,14 @@
+ 	require.Equal(t, int32(1), frozen.gets.Load(), "tested again without a new test result")
+ 	require.Equal(t, "c", group.selectedOutboundTCP.Load().Tag())
+ 
++	time.Sleep(2 * time.Millisecond) // separate successive samples on coarse clocks
+ 	// the next periodic result: b is tried once more, fails again, c stays
+ 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
+ 	group.performUpdateCheck()
+ 	require.Equal(t, int32(2), frozen.gets.Load())
+ 	require.Equal(t, "c", group.selectedOutboundTCP.Load().Tag())
+ 
++	time.Sleep(2 * time.Millisecond) // separate successive samples on coarse clocks
+ 	// b recovers: the result after that lets it back, and it is the faster one
+ 	frozen.mode.Store("full")
+ 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 110})
+@@ -189,6 +191,7 @@
+ 	require.Equal(t, "a", group.selectedOutboundTCP.Load().Tag())
+ 	require.Equal(t, int32(1), frozen.gets.Load())
+ 
++	time.Sleep(2 * time.Millisecond) // separate successive samples on coarse clocks
+ 	// the next round: both have results again, b within the tolerance of a
+ 	group.history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+ 	group.history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 30})
+--- a/protocol/group/urltest_failure_test.go
++++ b/protocol/group/urltest_failure_test.go
+@@ -35,7 +35,11 @@
+ 		outbounds[i] = member
+ 		history.StoreURLTestHistory(member.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: uint16(10 + 100*i)})
+ 	}
+-	group, err := NewURLTestGroup(ctx, nil, log.NewNOPFactory().Logger(), outbounds, nil, link, "", time.Minute, 50, 0, false)
++	manager := &testOutboundManager{members: make(map[string]adapter.Outbound)}
++	for _, member := range outbounds {
++		manager.members[member.Tag()] = member
++	}
++	group, err := NewURLTestGroup(ctx, manager, log.NewNOPFactory().Logger(), outbounds, nil, link, "", time.Minute, 50, 0, false)
+ 	require.NoError(t, err)
+ 	group.performUpdateCheck()
+ 	require.Equal(t, members[0].Tag(), group.selectedOutboundTCP.Load().Tag())
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -1,229 +1,229 @@
+-package vless
+-
+-import (
+-	"context"
+-	"net"
+-
+-	"github.com/sagernet/sing-box/adapter"
+-	"github.com/sagernet/sing-box/adapter/outbound"
+-	"github.com/sagernet/sing-box/common/dialer"
+-	"github.com/sagernet/sing-box/common/mux"
+-	"github.com/sagernet/sing-box/common/tls"
+-	C "github.com/sagernet/sing-box/constant"
+-	"github.com/sagernet/sing-box/log"
+-	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing-box/transport/v2ray"
+-	"github.com/sagernet/sing-vmess/packetaddr"
+-	"github.com/sagernet/sing-vmess/vless"
+-	"github.com/sagernet/sing/common"
+-	"github.com/sagernet/sing/common/bufio"
+-	E "github.com/sagernet/sing/common/exceptions"
+-	"github.com/sagernet/sing/common/logger"
+-	M "github.com/sagernet/sing/common/metadata"
+-	N "github.com/sagernet/sing/common/network"
+-)
+-
+-func RegisterOutbound(registry *outbound.Registry) {
+-	outbound.Register[option.VLESSOutboundOptions](registry, C.TypeVLESS, NewOutbound)
+-}
+-
+-var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+-
+-type Outbound struct {
+-	outbound.Adapter
+-	logger          logger.ContextLogger
+-	dialer          N.Dialer
+-	client          *vless.Client
+-	serverAddr      M.Socksaddr
+-	multiplexDialer *mux.Client
+-	tlsConfig       tls.Config
+-	tlsDialer       tls.Dialer
+-	transport       adapter.V2RayClientTransport
+-	packetAddr      bool
+-	xudp            bool
+-}
+-
+-func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSOutboundOptions) (adapter.Outbound, error) {
+-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+-	if err != nil {
+-		return nil, err
+-	}
+-	outbound := &Outbound{
+-		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeVLESS, tag, options.Network.Build(), options.DialerOptions),
+-		logger:     logger,
+-		dialer:     outboundDialer,
+-		serverAddr: options.ServerOptions.Build(),
+-	}
+-	if options.TLS != nil {
+-		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+-			Context:       ctx,
+-			Logger:        logger,
+-			ServerAddress: options.Server,
+-			Options:       common.PtrValueOrDefault(options.TLS),
+-			KTLSCompatible: common.PtrValueOrDefault(options.Transport).Type == "" &&
+-				!common.PtrValueOrDefault(options.Multiplex).Enabled &&
+-				options.Flow == "",
+-		})
+-		if err != nil {
+-			return nil, err
+-		}
+-		outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
+-	}
+-	if options.Flow != "" && common.PtrValueOrDefault(options.Transport).Type == C.V2RayTransportTypeXHTTP {
+-		// Vision needs the TLS connection itself; over XHTTP Xray has it only
+-		// with VLESS Encryption, which sing-box does not have (podkop-engine).
+-		return nil, E.New("flow ", options.Flow, " is not supported over the xhttp transport")
+-	}
+-	if options.Transport != nil {
+-		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.tlsConfig)
+-		if err != nil {
+-			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
+-		}
+-	}
+-	if options.PacketEncoding == nil {
+-		outbound.xudp = true
+-	} else {
+-		switch *options.PacketEncoding {
+-		case "":
+-		case "packetaddr":
+-			outbound.packetAddr = true
+-		case "xudp":
+-			outbound.xudp = true
+-		default:
+-			return nil, E.New("unknown packet encoding: ", *options.PacketEncoding)
+-		}
+-	}
+-	outbound.client, err = vless.NewClient(options.UUID, options.Flow, logger)
+-	if err != nil {
+-		return nil, err
+-	}
+-	outbound.multiplexDialer, err = mux.NewClientWithOptions((*vlessDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
+-	if err != nil {
+-		return nil, err
+-	}
+-	return outbound, nil
+-}
+-
+-func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+-	if h.multiplexDialer == nil {
+-		switch N.NetworkName(network) {
+-		case N.NetworkTCP:
+-			h.logger.InfoContext(ctx, "outbound connection to ", destination)
+-		case N.NetworkUDP:
+-			h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+-		}
+-		return (*vlessDialer)(h).DialContext(ctx, network, destination)
+-	} else {
+-		switch N.NetworkName(network) {
+-		case N.NetworkTCP:
+-			h.logger.InfoContext(ctx, "outbound multiplex connection to ", destination)
+-		case N.NetworkUDP:
+-			h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
+-		}
+-		return h.multiplexDialer.DialContext(ctx, network, destination)
+-	}
+-}
+-
+-func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+-	if h.multiplexDialer == nil {
+-		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+-		return (*vlessDialer)(h).ListenPacket(ctx, destination)
+-	} else {
+-		h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
+-		return h.multiplexDialer.ListenPacket(ctx, destination)
+-	}
+-}
+-
+-func (h *Outbound) MultiplexEnabled() bool {
+-	return h.multiplexDialer != nil
+-}
+-
+-func (h *Outbound) InterfaceUpdated() {
+-	if h.transport != nil {
+-		h.transport.Close()
+-	}
+-	if h.multiplexDialer != nil {
+-		h.multiplexDialer.Reset()
+-	}
+-}
+-
+-func (h *Outbound) Close() error {
+-	return common.Close(common.PtrOrNil(h.multiplexDialer), h.transport)
+-}
+-
+-type vlessDialer Outbound
+-
+-func (h *vlessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+-	ctx, metadata := adapter.ExtendContext(ctx)
+-	metadata.Outbound = h.Tag()
+-	metadata.Destination = destination
+-	var conn net.Conn
+-	var err error
+-	if h.transport != nil {
+-		conn, err = h.transport.DialContext(ctx)
+-	} else if h.tlsDialer != nil {
+-		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
+-	} else {
+-		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
+-	}
+-	if err != nil {
+-		return nil, err
+-	}
+-	switch N.NetworkName(network) {
+-	case N.NetworkTCP:
+-		h.logger.InfoContext(ctx, "outbound connection to ", destination)
+-		return h.client.DialEarlyConn(conn, destination)
+-	case N.NetworkUDP:
+-		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+-		if h.xudp {
+-			return h.client.DialEarlyXUDPPacketConn(conn, destination)
+-		} else if h.packetAddr {
+-			if destination.IsDomain() {
+-				return nil, E.New("packetaddr: domain destination is not supported")
+-			}
+-			packetConn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+-			if err != nil {
+-				return nil, err
+-			}
+-			return bufio.NewBindPacketConn(packetaddr.NewConn(packetConn, destination), destination), nil
+-		} else {
+-			return h.client.DialEarlyPacketConn(conn, destination)
+-		}
+-	default:
+-		return nil, E.Extend(N.ErrUnknownNetwork, network)
+-	}
+-}
+-
+-func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+-	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+-	ctx, metadata := adapter.ExtendContext(ctx)
+-	metadata.Outbound = h.Tag()
+-	metadata.Destination = destination
+-	var conn net.Conn
+-	var err error
+-	if h.transport != nil {
+-		conn, err = h.transport.DialContext(ctx)
+-	} else if h.tlsDialer != nil {
+-		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
+-	} else {
+-		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
+-	}
+-	if err != nil {
+-		common.Close(conn)
+-		return nil, err
+-	}
+-	if h.xudp {
+-		return h.client.DialEarlyXUDPPacketConn(conn, destination)
+-	} else if h.packetAddr {
+-		if destination.IsDomain() {
+-			return nil, E.New("packetaddr: domain destination is not supported")
+-		}
+-		conn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+-		if err != nil {
+-			return nil, err
+-		}
+-		return packetaddr.NewConn(conn, destination), nil
+-	} else {
+-		return h.client.DialEarlyPacketConn(conn, destination)
+-	}
+-}
++package vless
++
++import (
++	"context"
++	"net"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/mux"
++	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/transport/v2ray"
++	"github.com/sagernet/sing-vmess/packetaddr"
++	"github.com/sagernet/sing-vmess/vless"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/bufio"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func RegisterOutbound(registry *outbound.Registry) {
++	outbound.Register[option.VLESSOutboundOptions](registry, C.TypeVLESS, NewOutbound)
++}
++
++var _ adapter.OutboundWithMultiplex = (*Outbound)(nil)
++
++type Outbound struct {
++	outbound.Adapter
++	logger          logger.ContextLogger
++	dialer          N.Dialer
++	client          *vless.Client
++	serverAddr      M.Socksaddr
++	multiplexDialer *mux.Client
++	tlsConfig       tls.Config
++	tlsDialer       tls.Dialer
++	transport       adapter.V2RayClientTransport
++	packetAddr      bool
++	xudp            bool
++}
++
++func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSOutboundOptions) (adapter.Outbound, error) {
++	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
++	if err != nil {
++		return nil, err
++	}
++	outbound := &Outbound{
++		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeVLESS, tag, options.Network.Build(), options.DialerOptions),
++		logger:     logger,
++		dialer:     outboundDialer,
++		serverAddr: options.ServerOptions.Build(),
++	}
++	if options.TLS != nil && options.TLS.Enabled {
++		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
++			Context:       ctx,
++			Logger:        logger,
++			ServerAddress: options.Server,
++			Options:       common.PtrValueOrDefault(options.TLS),
++			KTLSCompatible: common.PtrValueOrDefault(options.Transport).Type == "" &&
++				!common.PtrValueOrDefault(options.Multiplex).Enabled &&
++				options.Flow == "",
++		})
++		if err != nil {
++			return nil, err
++		}
++		outbound.tlsDialer = tls.NewDialer(outboundDialer, outbound.tlsConfig)
++	}
++	if options.Flow != "" && common.PtrValueOrDefault(options.Transport).Type == C.V2RayTransportTypeXHTTP {
++		// Vision needs the TLS connection itself; over XHTTP Xray has it only
++		// with VLESS Encryption, which sing-box does not have (podkop-engine).
++		return nil, E.New("flow ", options.Flow, " is not supported over the xhttp transport")
++	}
++	if options.Transport != nil {
++		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.tlsConfig)
++		if err != nil {
++			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
++		}
++	}
++	if options.PacketEncoding == nil {
++		outbound.xudp = true
++	} else {
++		switch *options.PacketEncoding {
++		case "":
++		case "packetaddr":
++			outbound.packetAddr = true
++		case "xudp":
++			outbound.xudp = true
++		default:
++			return nil, E.New("unknown packet encoding: ", *options.PacketEncoding)
++		}
++	}
++	outbound.client, err = vless.NewClient(options.UUID, options.Flow, logger)
++	if err != nil {
++		return nil, err
++	}
++	outbound.multiplexDialer, err = mux.NewClientWithOptions((*vlessDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
++	if err != nil {
++		return nil, err
++	}
++	return outbound, nil
++}
++
++func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	if h.multiplexDialer == nil {
++		switch N.NetworkName(network) {
++		case N.NetworkTCP:
++			h.logger.InfoContext(ctx, "outbound connection to ", destination)
++		case N.NetworkUDP:
++			h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++		}
++		return (*vlessDialer)(h).DialContext(ctx, network, destination)
++	} else {
++		switch N.NetworkName(network) {
++		case N.NetworkTCP:
++			h.logger.InfoContext(ctx, "outbound multiplex connection to ", destination)
++		case N.NetworkUDP:
++			h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
++		}
++		return h.multiplexDialer.DialContext(ctx, network, destination)
++	}
++}
++
++func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	if h.multiplexDialer == nil {
++		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++		return (*vlessDialer)(h).ListenPacket(ctx, destination)
++	} else {
++		h.logger.InfoContext(ctx, "outbound multiplex packet connection to ", destination)
++		return h.multiplexDialer.ListenPacket(ctx, destination)
++	}
++}
++
++func (h *Outbound) MultiplexEnabled() bool {
++	return h.multiplexDialer != nil
++}
++
++func (h *Outbound) InterfaceUpdated() {
++	if h.transport != nil {
++		h.transport.Close()
++	}
++	if h.multiplexDialer != nil {
++		h.multiplexDialer.Reset()
++	}
++}
++
++func (h *Outbound) Close() error {
++	return common.Close(common.PtrOrNil(h.multiplexDialer), h.transport)
++}
++
++type vlessDialer Outbound
++
++func (h *vlessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	ctx, metadata := adapter.ExtendContext(ctx)
++	metadata.Outbound = h.Tag()
++	metadata.Destination = destination
++	var conn net.Conn
++	var err error
++	if h.transport != nil {
++		conn, err = h.transport.DialContext(ctx)
++	} else if h.tlsDialer != nil {
++		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
++	} else {
++		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
++	}
++	if err != nil {
++		return nil, err
++	}
++	switch N.NetworkName(network) {
++	case N.NetworkTCP:
++		h.logger.InfoContext(ctx, "outbound connection to ", destination)
++		return h.client.DialEarlyConn(conn, destination)
++	case N.NetworkUDP:
++		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++		if h.xudp {
++			return h.client.DialEarlyXUDPPacketConn(conn, destination)
++		} else if h.packetAddr {
++			if destination.IsDomain() {
++				return nil, E.New("packetaddr: domain destination is not supported")
++			}
++			packetConn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
++			if err != nil {
++				return nil, err
++			}
++			return bufio.NewBindPacketConn(packetaddr.NewConn(packetConn, destination), destination), nil
++		} else {
++			return h.client.DialEarlyPacketConn(conn, destination)
++		}
++	default:
++		return nil, E.Extend(N.ErrUnknownNetwork, network)
++	}
++}
++
++func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++	ctx, metadata := adapter.ExtendContext(ctx)
++	metadata.Outbound = h.Tag()
++	metadata.Destination = destination
++	var conn net.Conn
++	var err error
++	if h.transport != nil {
++		conn, err = h.transport.DialContext(ctx)
++	} else if h.tlsDialer != nil {
++		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
++	} else {
++		conn, err = h.dialer.DialContext(ctx, N.NetworkTCP, h.serverAddr)
++	}
++	if err != nil {
++		common.Close(conn)
++		return nil, err
++	}
++	if h.xudp {
++		return h.client.DialEarlyXUDPPacketConn(conn, destination)
++	} else if h.packetAddr {
++		if destination.IsDomain() {
++			return nil, E.New("packetaddr: domain destination is not supported")
++		}
++		conn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
++		if err != nil {
++			return nil, err
++		}
++		return packetaddr.NewConn(conn, destination), nil
++	} else {
++		return h.client.DialEarlyPacketConn(conn, destination)
++	}
++}
+--- /dev/null
++++ b/protocol/group/atlas.go
+@@ -0,0 +1,179 @@
++package group
++
++import (
++	"context"
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"net"
++	"os"
++	"sync/atomic"
++	"time"
++)
++
++// Per-process bound. Saturation always falls back to the normal path.
++var atlasSlots = make(chan struct{}, 8)
++
++type atlasPlan struct {
++	wins    atomic.Int32
++	primary adapter.Outbound
++	backups []adapter.Outbound
++	until   time.Time
++}
++
++func (s *Selector) SetStandby(active string, names []string) bool {
++	s.atlasMu.Lock()
++	defer s.atlasMu.Unlock()
++	if len(names) == 0 {
++		s.atlas.Store(nil)
++		return true
++	}
++	primary := s.selected.Load()
++	if len(names) > 2 || primary == nil || primary.Tag() != active || !atlasEligible(primary) {
++		return false
++	}
++	p := &atlasPlan{primary: primary, until: time.Now().Add(30 * time.Second)}
++	for _, name := range names {
++		b := s.outbounds[name]
++		if b == nil || name == active || !atlasEligible(b) || (len(p.backups) > 0 && p.backups[0].Tag() == name) {
++			return false
++		}
++		p.backups = append(p.backups, b)
++	}
++	s.atlas.Store(p)
++	return true
++}
++
++func atlasEligible(b adapter.Outbound) bool {
++	switch b.Type() {
++	case "vless", "vmess", "hysteria2", "trojan", "shadowsocks", "tuic", "hysteria", "anytls":
++		for _, n := range b.Network() {
++			if n == N.NetworkTCP {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++type atlasDialer struct {
++	adapter.Outbound
++	selector *Selector
++	plan     *atlasPlan
++}
++
++func (d atlasDialer) DialContext(ctx context.Context, n string, dst M.Socksaddr) (net.Conn, error) {
++	p := d.plan
++	valid := func() bool { return d.selector.atlas.Load() == p && time.Now().Before(p.until) }
++	if n != N.NetworkTCP || !valid() {
++		return d.Outbound.DialContext(ctx, n, dst)
++	}
++	return atlasRaceNotify(ctx, len(p.backups), 300*time.Millisecond, valid, func() {
++		// One diagnostic hint per lease, never switch the entire group on a slow site.
++		if p.wins.Add(1) == 2 {
++			_, _ = os.Stderr.WriteString("atlas-pending " + p.primary.Tag() + "\n")
++		}
++	}, func(c context.Context, i int) (net.Conn, error) {
++		b := d.Outbound
++		if i > 0 {
++			b = p.backups[i-1]
++		}
++		return b.DialContext(adapter.OverrideContext(c), n, dst)
++	})
++}
++
++// Race only socket setup. The caller retains the client stream until a winner exists.
++func atlasRace(ctx context.Context, count int, step time.Duration, valid func() bool, dial func(context.Context, int) (net.Conn, error)) (net.Conn, error) {
++	return atlasRaceNotify(ctx, count, step, valid, nil, dial)
++}
++
++func atlasRaceNotify(ctx context.Context, count int, step time.Duration, valid func() bool, notify func(), dial func(context.Context, int) (net.Conn, error)) (net.Conn, error) {
++	type result struct {
++		conn net.Conn
++		err  error
++		idx  int
++	}
++	out := make(chan result)
++	done := make(chan struct{})
++	defer close(done)
++	var cancel [3]context.CancelFunc
++	winner := -1
++	defer func() {
++		for i, f := range cancel {
++			if f != nil && i != winner {
++				f()
++			}
++		}
++	}()
++	started, running := 0, 0
++	start := func() bool {
++		i := started
++		if i > 0 {
++			if !valid() {
++				return false
++			}
++			select {
++			case atlasSlots <- struct{}{}:
++			default:
++				return false
++			}
++		}
++		c, stop := context.WithCancel(ctx)
++		cancel[i] = stop
++		started++
++		running++
++		go func() {
++			if i > 0 {
++				defer func() { <-atlasSlots }()
++			}
++			conn, err := dial(c, i)
++			select {
++			case out <- result{conn, err, i}:
++			case <-done:
++				if conn != nil {
++					conn.Close()
++				}
++			}
++		}()
++		return true
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	start()
++	timer := time.NewTimer(step)
++	defer timer.Stop()
++	var first error
++	for running > 0 {
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-timer.C:
++			if started <= count && start() && started <= count {
++				timer.Reset(step)
++			}
++		case r := <-out:
++			running--
++			if r.err == nil && ctx.Err() == nil && (r.idx == 0 || valid()) {
++				winner = r.idx
++				if winner > 0 && notify != nil {
++					notify()
++				}
++				return r.conn, nil
++			}
++			if r.conn != nil {
++				r.conn.Close()
++			}
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			if r.idx == 0 {
++				first = r.err
++			}
++			if started <= count && start() {
++				timer.Reset(step)
++			}
++		}
++	}
++	return nil, first
++}
+--- /dev/null
++++ b/protocol/group/atlas_test.go
+@@ -0,0 +1,120 @@
++package group
++
++import (
++	"context"
++	"errors"
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestAtlasAttempts(t *testing.T) {
++	for _, win := range []int{0, 1, 2} {
++		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++		var calls atomic.Int32
++		start := time.Now()
++		c, err := atlasRace(ctx, 2, 20*time.Millisecond, func() bool { return true }, func(c context.Context, i int) (net.Conn, error) {
++			calls.Add(1)
++			if i == win {
++				x, y := net.Pipe()
++				y.Close()
++				return x, nil
++			}
++			<-c.Done()
++			return nil, c.Err()
++		})
++		if err != nil || time.Since(start) < time.Duration(win)*20*time.Millisecond || calls.Load() != int32(win+1) {
++			t.Fatalf("win %d: %v %d", win, err, calls.Load())
++		}
++		c.Close()
++		cancel()
++	}
++}
++func TestAtlasFastError(t *testing.T) {
++	x, y := net.Pipe()
++	defer y.Close()
++	c, err := atlasRace(context.Background(), 2, time.Second, func() bool { return true }, func(c context.Context, i int) (net.Conn, error) {
++		if i == 2 {
++			return x, nil
++		}
++		return nil, errors.New("fail")
++	})
++	if err != nil || c != x {
++		t.Fatal(err)
++	}
++	c.Close()
++}
++func TestAtlasLoserClosed(t *testing.T) {
++	late, other := net.Pipe()
++	defer other.Close()
++	x, y := net.Pipe()
++	defer y.Close()
++	release := make(chan struct{})
++	c, err := atlasRace(context.Background(), 1, time.Millisecond, func() bool { return true }, func(c context.Context, i int) (net.Conn, error) {
++		if i == 1 {
++			return x, nil
++		}
++		<-release
++		return late, nil
++	})
++	close(release)
++	if err != nil || c != x {
++		t.Fatal(err)
++	}
++	c.Close()
++	other.SetReadDeadline(time.Now().Add(time.Second))
++	if _, e := other.Read(make([]byte, 1)); e == nil || e.Error() != "EOF" {
++		t.Fatalf("late socket: %v", e)
++	}
++}
++func TestAtlasExpired(t *testing.T) {
++	fail := errors.New("failed")
++	_, err := atlasRace(context.Background(), 2, time.Millisecond, func() bool { return false }, func(c context.Context, i int) (net.Conn, error) {
++		if i != 0 {
++			t.Error("unexpected backup")
++		}
++		return nil, fail
++	})
++	if err != fail {
++		t.Fatal(err)
++	}
++}
++func TestAtlasSelector(t *testing.T) {
++	slow := func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	main := newTestMember("vless", "a", slow)
++	b := newTestMember("hysteria2", "b", slow)
++	x, y := net.Pipe()
++	defer y.Close()
++	c := newTestMember("vless", "c", func(context.Context, string, M.Socksaddr) (net.Conn, error) { return x, nil })
++	s := &Selector{outbounds: map[string]adapter.Outbound{"a": main, "b": b, "c": c, "direct": newTestMember("direct", "direct", slow)}}
++	s.selected.Store(main)
++	if s.SetStandby("a", []string{"direct"}) || s.SetStandby("b", []string{"c"}) || s.SetStandby("a", []string{"b", "b"}) || !s.SetStandby("a", []string{"b", "c"}) {
++		t.Fatal("plan validation")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	d := atlasDialer{main, s, s.atlas.Load()}
++	start := time.Now()
++	conn, err := d.DialContext(ctx, "tcp", M.Socksaddr{})
++	elapsed := time.Since(start)
++	t.Log("second backup", elapsed)
++	if err != nil || conn != x || elapsed < 600*time.Millisecond || elapsed > 2*time.Second || s.Now() != "a" {
++		t.Fatal(elapsed, err)
++	}
++	defer conn.Close()
++	go func() { conn.Write([]byte("X")) }()
++	y.SetReadDeadline(time.Now().Add(time.Second))
++	var data [1]byte
++	if _, err := y.Read(data[:]); err != nil || data[0] != 'X' {
++		t.Fatal("payload")
++	}
++	if !s.SelectOutbound("a") || s.atlas.Load() != nil {
++		t.Fatal("manual selection")
++	}
++}
