@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.5
+on:
+  push:
+    branches: [release-0375-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0375
+          echo "b97612918783f5a1964de67b2232ef5186d68bc33abbdbc952cf64b57f4d0bec  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "faa05384dff2e46f39971f10ed8c3c6d62dae7ef373390f745c9ce6773d126cd  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.5-beta verified0375/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.5 beta" --notes "Избранные профили, ускоренный возврат на любимый сервер и резервная проверка версии при ограничениях API GitHub. Движок 1.13.21-r10. Перед установкой сохраните настройки."
