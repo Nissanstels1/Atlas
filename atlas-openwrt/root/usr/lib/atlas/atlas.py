@@ -3128,7 +3128,6 @@ def dispatch(method, args):
                 if ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local):sources.add(str(ip))
             return dict(ok=True,devices=sorted(sources)[:64])
         if kind in ('yt-start','yt-read','yt-stop'):
-            import secrets
             token=args.get('key')
             if not isinstance(token,str) or len(token)>100:raise AtlasError('Некорректный тест')
             if kind=='yt-start':
