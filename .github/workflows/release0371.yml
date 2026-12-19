@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.1
+on:
+  push:
+    branches: [release-0371-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0371
+          echo "5272b0c3eb2d357d839c994ee4fbbe38d803206401c18e99985d97db496f08d9  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "7438c8294377df52e2cc4ff66c1e1deb761a4de9adb11bc0f7ad972b25a34fc1  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.1-beta verified0371/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.1 beta" --notes "Компактный интерфейс Atlas, мобильное меню, быстрый доступ к проверке и настройкам, обновлённые строки профилей и монитор соединений. Движок 1.13.21-r10. Перед установкой сохраните настройки."
