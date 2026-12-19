@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.2
+on:
+  push:
+    branches: [release-0372-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0372
+          echo "f12d39e596af63a76a3dc521a8fc689d5c91d85117096d1ad3e1130f7f15647e  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "d855021d4d2ce6c94692ab543b0808bd23442f66c2113a0b65b835cc32240f8a  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.2-beta verified0372/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.2 beta" --notes "Замер скорости YouTube на роутере без выбора IP, исправление перекрытия меню LuCI и контраста кнопки закрытия. Движок 1.13.21-r10. Перед установкой сохраните настройки."
