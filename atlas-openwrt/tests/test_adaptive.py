@@ -157,6 +157,8 @@ class AdaptiveConfigTests(unittest.TestCase):
         self.assertNotIn('adaptive_list',acl['read']['ubus']['atlas'])
         self.assertIn('adaptive_list',acl['write']['ubus']['atlas'])
 
+    # The simulated child handles engine logs only, not the version command.
+    @patch.object(core.engine_features,'capabilities',new=lambda: set())
     def test_supervisor_feeds_failed_direct_events_to_bounded_worker(self):
         current=state_with_node();current['settings']['adaptive_proxy_enabled']=True
         config=core.make_config(current)
@@ -186,6 +188,8 @@ class AdaptiveConfigTests(unittest.TestCase):
             self.assertEqual(observed,['media.example.com'])
             self.assertEqual(json.loads((run/'adaptive-rules.json').read_text())['rules'],[])
 
+    # The simulated child handles engine logs only, not the version command.
+    @patch.object(core.engine_features,'capabilities',new=lambda: set())
     def test_supervisor_correlates_device_sni_without_exposing_debug_log(self):
         current=state_with_node();current['settings']['adaptive_proxy_enabled']=True
         config=core.make_config(current)

@@ -118,6 +118,21 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):dns_public_addresses(answer(b'\x01\x01\x01\x01')[:-1],1234,q)
         with self.assertRaises(ValueError):dns_public_addresses(answer(b'\x01\x01\x01\x01'),1235,q)
 
+    def test_proxy_scopes_do_not_disable_unrelated_fallback(self):
+        scoped=dict(enabled=True,id='main',policy='proxy',source_ips=['192.168.1.2/32'])
+        video=dict(enabled=True,id='video',policy='proxy')
+        feed=dict(enabled=True,section='video',policy='proxy')
+        settings=dict(mode='rules',sections=[scoped,video],remote_lists=[feed],
+                      bypass_domains=['bank.example'],blocked_domains=['ads.example'])
+        for host in ['zalipay.app','api.ru.zalipay.app']:
+            self.assertTrue(may_probe(host,settings))
+        for host in ['gosuslugi.ru','login.bank.example','cdn.ads.example']:
+            self.assertFalse(may_probe(host,settings))
+        for key in ['exclude_source_ips','exclude_cidrs','ports','networks','source_interfaces']:
+            self.assertFalse(may_probe('zalipay.app',dict(settings,sections=[dict(scoped,**{key:['x']})])))
+        feed['enabled']=False
+        self.assertFalse(may_probe('zalipay.app',settings))
+
     def test_uncertain_explicit_rules_fail_closed(self):
         settings={'mode':'rules','bypass_domains':['bank.example.com'],'sections':[], 'remote_lists':[]}
         self.assertFalse(may_probe('pay.bank.example.com',settings))

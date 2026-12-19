@@ -243,12 +243,21 @@ def suspension_reason(settings):
     for section in settings.get('sections',[]):
         if not section.get('enabled'):continue
         if section.get('exclude_source_ips') or section.get('exclude_cidrs'):return 'sections'
-        if any(section.get(key) for key in ('source_ips','routed_source_ips','source_interfaces','ports','networks')):
+        # Proxy-only selectors already route before the adaptive fallback.
+        # They impose no direct/block exception on unrelated destinations.
+        proxy=section.get('policy')=='proxy'
+        if any(section.get(key) for key in ('source_interfaces','ports','networks')):
             return 'sections'
+        by_source=section.get('source_ips') or section.get('routed_source_ips')
+        if by_source and not proxy:return 'sections'
         for rule in section.get('connection_rules',[]):
             if rule.get('cidrs'):return 'sections'
-        if section.get('cidrs') or not section.get('domains'):
-            return 'sections'
+        if section.get('cidrs'):return 'sections'
+        if not section.get('domains'):
+            listed=section.get('id') and any(
+                item.get('enabled') and item.get('section')==section['id'] and item.get('policy')=='proxy'
+                for item in settings.get('remote_lists',[]))
+            if not proxy or not (by_source or listed):return 'sections'
     return ''
 
 
