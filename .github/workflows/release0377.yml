@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.37.7
+on:
+  push:
+    branches: [release-0377-verified]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          cd verified0377
+          echo "9d55221389c905e35cc322215de41c204e4330e19cf6d8e72451ee840e10ce82  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "0024a11c3e3c1dcf6c983e5b87a6c840b4adb9906dfe92187e50652d13028295  SHA256SUMS.sig" | sha256sum -c -
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.37.7-beta verified0377/* --target "$(git rev-parse HEAD^)" --prerelease --title "Atlas 0.37.7 beta" --notes "Восстановление зависших соединений, резерв для QUIC и отображение кнопки применения только при наличии изменений. Движок 1.13.21-r12. Сохраните настройки перед обновлением."
