@@ -33,7 +33,7 @@ const root = path.resolve(__dirname, '..');
       if(method==='status')return Promise.resolve(structuredClone(d));
       if(method==='save_settings'){
         if('quick_favorite' in args[0]){d.settings.favorite_profile=args[0].quick_favorite;return Promise.resolve({ok:true,switched:true});}
-        d.settings=args[0];
+        d.settings=args[0];d.needs_apply=true;
       }
       if(method==='save_subscription'){
         let [id,name,url,enabled]=args;
@@ -42,6 +42,7 @@ const root = path.resolve(__dirname, '..');
         else d.subscriptions.push({id:'c'.repeat(16),name,enabled,count:0,host:new URL(url).hostname,metadata:{}});
       }
       if(method==='delete_subscription')d.subscriptions=d.subscriptions.filter(s=>s.id!==args[0]);
+      if(method==='action' && args[0]==='apply')d.needs_apply=false;
       if(method==='action')d.job={id:'testjob',status:'done',message:'Готово'};
       return Promise.resolve({ok:true});}};
     const ui={addNotification:()=>{},hideModal:()=>document.querySelector('#modal')?.remove(),showModal:(title,children)=>{ui.hideModal();let modal=el('div',{id:'modal',style:'position:fixed;top:10%;left:25%;width:50%;padding:30px;background:#202632;color:white;border:1px solid #888;z-index:10'},[el('h2',{},title),children]);document.body.appendChild(modal);}};
@@ -76,7 +77,11 @@ const root = path.resolve(__dirname, '..');
   await page.getByRole('button',{name:'Сохранить и применить',exact:true}).click();
   if(await page.evaluate(()=>window.data.settings.interval_hours)!==24)throw Error('Interval not saved');
   await page.getByRole('button',{name:/Обзор/,exact:false}).click();
-  await page.getByRole('button',{name:'Применить изменения'}).click();
+  const apply=page.getByRole('button',{name:'Применить изменения',exact:true});
+  if(await apply.count())throw Error('Apply still shown after save and apply');
+  await page.evaluate(async()=>{window.data.needs_apply=true;await window.app.reload();});
+  await apply.click();
+  await apply.waitFor({state:'detached',timeout:4500});
   const actions=await page.evaluate(()=>window.calls.filter(c=>c.method==='action'));
   if(!actions.some(c=>c.args[0]==='apply'))throw Error('Apply RPC not invoked');
   await page.setViewportSize({width:390,height:844});

@@ -84,7 +84,15 @@ const all=n=>[n,...n.children.flatMap(all)];
  data.subscriptions=[{id:'a'.repeat(16),name:'<img src=x onerror=alert(1)>',host:'example.com',count:1,enabled:true,metadata:{}}];
  data.nodes=[{key:'a'.repeat(32),name:'Node',subscription:'Test',type:'vless',server:'example.com',port:443}];
  data.runtime={measurements:{['a'.repeat(32)]:{ok:true,latency_ms:50,checked_at:'2000-01-01T00:00:00Z'}}};
- app.data=data;app.navigate('overview',true);const selftestButton=all(app.root).find(n=>n.tag==='button'&&n.textContent==='Проверить Atlas');
+ app.data=data;
+ const originalRunning=data.running;
+ for(const [running,pending,expected] of [[true,false,''],[true,true,'Применить изменения'],[true,false,''],[false,false,'Запустить Atlas']]){
+  data.running=running;data.needs_apply=pending;app.navigate('overview',true);
+  const primary=all(app.root).filter(n=>n.tag==='button'&&['Применить изменения','Запустить Atlas'].includes(n.textContent));
+  assert(primary.map(n=>n.textContent).join('')===expected,'apply state '+running+' '+pending);
+ }
+ data.running=originalRunning;delete data.needs_apply;
+ app.navigate('overview',true);const selftestButton=all(app.root).find(n=>n.tag==='button'&&n.textContent==='Проверить Atlas');
  const beforeSelftest=calls.length;selftestButton.listeners.click({currentTarget:selftestButton});await new Promise(r=>setTimeout(r,0));
  assert(app.tab==='privacy'&&calls.slice(beforeSelftest).some(c=>c.method==='action'&&c.args[0]==='selftest'),'Overview check must start self-test and show its results');
  app.data=data;app.navigate('nodes');

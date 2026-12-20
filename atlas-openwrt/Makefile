@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-atlas
-PKG_VERSION:=0.37.6
+PKG_VERSION:=0.37.7
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT MPL-2.0
 PKGARCH:=all

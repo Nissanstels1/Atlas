@@ -1,0 +1,618 @@
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -44,7 +44,7 @@
+ 			}
+ 			render.NoContent(w, r)
+ 		})
+-		r.Put("/", updateProxy)
++		r.Put("/", func(w http.ResponseWriter, r *http.Request) { updateProxy(server, w, r) })
+ 	})
+ 	return r
+ }
+@@ -174,10 +174,11 @@
+ }
+ 
+ type UpdateProxyRequest struct {
+-	Name string `json:"name"`
+-}
+-
+-func updateProxy(w http.ResponseWriter, r *http.Request) {
++	Failed string `json:"failed"`
++	Name   string `json:"name"`
++}
++
++func updateProxy(server *Server, w http.ResponseWriter, r *http.Request) {
+ 	req := UpdateProxyRequest{}
+ 	if err := render.DecodeJSON(r.Body, &req); err != nil {
+ 		render.Status(r, http.StatusBadRequest)
+@@ -193,12 +194,16 @@
+ 		return
+ 	}
+ 
+-	if !selector.SelectOutbound(req.Name) {
++	failed := req.Failed != "" && req.Failed != req.Name && selector.Now() == req.Failed && selector.AtlasBackup(req.Failed, false) != nil
++	if !selector.SelectIfCurrent(req.Name, req.Failed) {
+ 		render.Status(r, http.StatusBadRequest)
+ 		render.JSON(w, r, newError("Selector update error: not found"))
+ 		return
+ 	}
+ 
++	if failed && selector.Now() == req.Name {
++		server.trafficManager.RecoverStalled(proxy.Tag(), req.Failed)
++	}
+ 	render.NoContent(w, r)
+ }
+ 
+--- a/experimental/clashapi/trafficontrol/manager.go
++++ b/experimental/clashapi/trafficontrol/manager.go
+@@ -74,6 +74,7 @@
+ 		closedAt := time.Now()
+ 		metadata.ClosedAt = closedAt
+ 		metadataCopy := *metadata
++		metadataCopy.recovery = nil
+ 		m.closedConnectionsAccess.Lock()
+ 		if m.closedConnections.Len() >= closedConnectionsLimit {
+ 			m.closedConnections.PopFront()
+--- a/experimental/clashapi/trafficontrol/tracker.go
++++ b/experimental/clashapi/trafficontrol/tracker.go
+@@ -18,6 +18,7 @@
+ )
+ 
+ type TrackerMetadata struct {
++	recovery     *recovery
+ 	ID           uuid.UUID
+ 	Metadata     adapter.InboundContext
+ 	CreatedAt    time.Time
+@@ -104,6 +105,9 @@
+ }
+ 
+ func (tt *TCPConn) Close() error {
++	if r := tt.metadata.recovery; r != nil {
++		r.closed.Store(true)
++	}
+ 	tt.manager.Leave(tt)
+ 	return tt.ExtendedConn.Close()
+ }
+@@ -160,11 +164,13 @@
+ 	upload := new(atomic.Int64)
+ 	download := new(atomic.Int64)
+ 	began := time.Now()
++	recovery := observe(metadata, matchOutbound, outbound, host, false)
+ 	tracker := &TCPConn{
+ 		ExtendedConn: bufio.NewCounterConn(conn, []N.CountFunc{func(n int64) {
+ 			if upload.Add(n) == n && metadata.Destination.Port == 443 {
+ 				watchResponse(outbound, download)
+ 			}
++			recovery.demand(download, upload, n)
+ 			manager.PushUploaded(n)
+ 		}}, []N.CountFunc{func(n int64) {
+ 			total := download.Add(n)
+@@ -175,6 +181,9 @@
+ 				}
+ 				atlas.Observe(host, stage, time.Since(began))
+ 			}
++			if recovery != nil && atlas.Auto && total >= 1024 && total-n < 1024 {
++				recovery.scope.NoteTCP(time.Now())
++			}
+ 			if monitor && total >= 1024 && total-n < 1024 {
+ 				atlas.Signal(host, "tcp", time.Now())
+ 			}
+@@ -187,6 +196,7 @@
+ 			manager.PushDownloaded(n)
+ 		}}),
+ 		metadata: TrackerMetadata{
++			recovery:     recovery,
+ 			ID:           id,
+ 			Metadata:     metadata,
+ 			CreatedAt:    time.Now(),
+@@ -214,6 +224,9 @@
+ }
+ 
+ func (ut *UDPConn) Close() error {
++	if r := ut.metadata.recovery; r != nil {
++		r.closed.Store(true)
++	}
+ 	ut.manager.Leave(ut)
+ 	return ut.PacketConn.Close()
+ }
+@@ -271,17 +284,26 @@
+ 	download := new(atomic.Int64)
+ 	var notified atomic.Bool
+ 	started := time.Now()
++	recovery := observe(metadata, matchOutbound, outbound, host, true)
+ 	trackerConn := &UDPConn{
+ 		PacketConn: bufio.NewCounterPacketConn(conn, []N.CountFunc{func(n int64) {
++			if recovery != nil && download.Load() == 0 && n >= 1200 {
++				recovery.unanswered(n, time.Since(started), download, func() { conn.Close() })
++			}
+ 			if upload.Load() == 0 && n >= 1000 && metadata.Destination.Port == 443 {
+ 				watchResponse(outbound, download)
+ 			}
+ 			if total := upload.Add(n); monitor && n >= 1200 && total >= 3600 && download.Load() == 0 && time.Since(started) >= 2*time.Second && notified.CompareAndSwap(false, true) {
+ 				atlas.Signal(host, "silent", time.Now())
+ 			}
++			recovery.demand(download, upload, n)
+ 			manager.PushUploaded(n)
+ 		}}, []N.CountFunc{func(n int64) {
+-			if download.Add(n) == n && monitor {
++			total := download.Add(n)
++			if total == n && recovery != nil {
++				recovery.scope.Replied()
++			}
++			if total == n && monitor {
+ 				atlas.Signal(host, "udp", time.Now())
+ 			}
+ 			if counter != nil {
+@@ -293,6 +315,7 @@
+ 			manager.PushDownloaded(n)
+ 		}}),
+ 		metadata: TrackerMetadata{
++			recovery:     recovery,
+ 			ID:           id,
+ 			Metadata:     metadata,
+ 			CreatedAt:    time.Now(),
+--- a/protocol/group/selector.go
++++ b/protocol/group/selector.go
+@@ -124,11 +124,19 @@
+ }
+ 
+ func (s *Selector) SelectOutbound(tag string) bool {
++	return s.SelectIfCurrent(tag, "")
++}
++
++func (s *Selector) SelectIfCurrent(tag, expected string) bool {
+ 	detour, loaded := s.outbounds[tag]
+ 	if !loaded {
+ 		return false
+ 	}
+ 	s.atlasMu.Lock()
++	if expected != "" && s.Now() != expected {
++		s.atlasMu.Unlock()
++		return false
++	}
+ 	s.atlas.Store(nil)
+ 	previous := s.selected.Swap(detour)
+ 	s.atlasMu.Unlock()
+--- a/route/route.go
++++ b/route/route.go
+@@ -309,6 +309,33 @@
+ 			if group, ok := selectedOutbound.(adapter.OutboundGroup); ok && group.Now() != "policy-block" && common.Contains(group.All(), t.Key) {
+ 				if candidate, found := r.outbound.Outbound(t.Key); found && common.Contains(candidate.Network(), N.NetworkUDP) && candidate.Type() != C.TypeDirect && candidate.Type() != C.TypeBlock {
+ 					selectedOutbound = candidate
++				}
++			}
++		}
++	}
++	if atlas.Auto && metadata.Inbound == "tun" && metadata.Protocol == C.ProtocolQUIC && metadata.Destination.Port == 443 {
++		if group, ok := selectedOutbound.(interface {
++			adapter.OutboundGroup
++			AtlasBackup(string, bool) adapter.Outbound
++		}); ok {
++			host := metadata.Destination.Fqdn
++			if host == "" {
++				host = metadata.Domain
++			}
++			process := ""
++			if metadata.ProcessInfo != nil {
++				process = metadata.ProcessInfo.ProcessPath
++			}
++			active := group.Now()
++			scope := atlas.WebScope(metadata.Source.Addr, metadata.Destination.Addr, host, selectedOutbound.Tag(), active, process)
++			tcp, retry := scope.Next(time.Now())
++			if tcp && group.AtlasBackup(active, false) != nil {
++				N.ReleaseMultiPacketBuffer(packetBuffers)
++				return (&R.RuleActionReject{Method: C.RuleActionRejectMethodDefault, NoDrop: true}).Error(ctx)
++			}
++			if retry {
++				if b := group.AtlasBackup(active, true); b != nil {
++					selectedOutbound = b
+ 				}
+ 			}
+ 		}
+--- a/route/route_log_test.go
++++ b/route/route_log_test.go
+@@ -291,6 +291,7 @@
+ 
+ 	// the interval is over
+ 	snifferPanicLogInterval = time.Nanosecond
++ time.Sleep(2*time.Millisecond) // let coarse host clocks advance
+ 	defer func() { snifferPanicLogInterval = time.Minute }()
+ 	sniffPacket()
+ 	logged = output.String()
+--- a/protocol/group/atlas.go
++++ b/protocol/group/atlas.go
+@@ -177,3 +177,22 @@
+ 	}
+ 	return nil, first
+ }
++
++// Only profiles from the controller's short-lived verified plan may be used.
++func (s *Selector) AtlasBackup(active string, udp bool) adapter.Outbound {
++	p := s.atlas.Load()
++	if p == nil || p.primary.Tag() != active || !time.Now().Before(p.until) {
++		return nil
++	}
++	for _, b := range p.backups {
++		if !udp {
++			return b
++		}
++		for _, n := range b.Network() {
++			if n == N.NetworkUDP {
++				return b
++			}
++		}
++	}
++	return nil
++}
+--- /dev/null
++++ b/common/atlas/recovery.go
+@@ -0,0 +1,95 @@
++package atlas
++
++import (
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Only a matching LAN client, destination and managed selector can consume a hint.
++type Scope struct {
++	Client               netip.Addr
++	Host, Group, Profile string
++}
++type hint struct{ tcp, prefer, retry, cooldown time.Time }
++
++var hints = make(map[Scope]hint)
++var hintMu sync.Mutex
++var tailnet = netip.MustParsePrefix("100.64.0.0/10")
++var tailnet6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
++
++func WebScope(src, dst netip.Addr, host, group, profile, process string) Scope {
++	host = strings.TrimSuffix(strings.ToLower(host), ".")
++	if group == "" || profile == "" || host == "" || len(host) > 253 || !src.IsValid() || !src.Unmap().IsPrivate() || tailnet6.Contains(src) || tailnet.Contains(dst.Unmap()) || tailnet6.Contains(dst) || strings.Contains(strings.ToLower(process), "tailscale") {
++		return Scope{}
++	}
++	for _, suffix := range []string{"tailscale.com", "tailscale.io", "ts.net", "tailscale.net", "local", "lan", "home.arpa"} {
++		if host == suffix || strings.HasSuffix(host, "."+suffix) {
++			return Scope{}
++		}
++	}
++	return Scope{src, host, group, profile}
++}
++func (s Scope) NoteTCP(now time.Time) {
++	if s.Host == "" {
++		return
++	}
++	hintMu.Lock()
++	defer hintMu.Unlock()
++	v := hints[s]
++	v.tcp = now.Add(2 * time.Minute)
++	prune(hints, s, 256)
++	hints[s] = v
++}
++func (s Scope) Silent(now time.Time, backup bool) bool {
++	if s.Host == "" {
++		return false
++	}
++	hintMu.Lock()
++	defer hintMu.Unlock()
++	v := hints[s]
++	if now.Before(v.prefer) {
++		return false
++	}
++	if now.Before(v.tcp) {
++		v.prefer = now.Add(90 * time.Second)
++	} else if backup && !now.Before(v.cooldown) {
++		v.cooldown = now.Add(30 * time.Second)
++		v.retry = now.Add(8 * time.Second)
++	} else {
++		return false
++	}
++	prune(hints, s, 256)
++	hints[s] = v
++	return true
++}
++func (s Scope) Next(now time.Time) (tcp, backup bool) {
++	if s.Host == "" {
++		return
++	}
++	hintMu.Lock()
++	defer hintMu.Unlock()
++	v := hints[s]
++	if now.Before(v.prefer) {
++		return true, false
++	}
++	if now.Before(v.retry) {
++		v.retry = time.Time{}
++		hints[s] = v
++		return false, true
++	}
++	return
++}
++func (s Scope) Replied() {
++	if s.Host == "" {
++		return
++	}
++	hintMu.Lock()
++	defer hintMu.Unlock()
++	if v, ok := hints[s]; ok {
++		v.retry = time.Time{}
++		v.prefer = time.Time{}
++		hints[s] = v
++	}
++}
+--- /dev/null
++++ b/common/atlas/recovery_test.go
+@@ -0,0 +1,75 @@
++package atlas
++
++import (
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func TestAtlasRecoveryScope(t *testing.T) {
++	hints = make(map[Scope]hint)
++	client := netip.MustParseAddr("192.168.10.5")
++	var ip netip.Addr
++	scope := WebScope(client, ip, "example.org", "proxy", "favorite", "")
++	now := time.Now()
++	if scope.Silent(now, false) {
++		t.Fatal("no recovery path")
++	}
++	if !scope.Silent(now, true) {
++		t.Fatal("no backup")
++	}
++	other := scope
++	other.Group = "youtube"
++	if a, b := other.Next(now); a || b {
++		t.Fatal("group")
++	}
++	other = scope
++	other.Client = client.Next()
++	if a, b := other.Next(now); a || b {
++		t.Fatal("client")
++	}
++	if a, b := scope.Next(now); a || !b {
++		t.Fatal("next QUIC")
++	}
++	if a, b := scope.Next(now); a || b {
++		t.Fatal("replayed hint")
++	}
++	if scope.Silent(now.Add(time.Second), true) {
++		t.Fatal("cooldown")
++	}
++	if !scope.Silent(now.Add(31*time.Second), true) {
++		t.Fatal("retry after cooldown")
++	}
++	if a, b := scope.Next(now.Add(40 * time.Second)); a || b {
++		t.Fatal("expiry")
++	}
++	scope.NoteTCP(now)
++	scope.Silent(now, true)
++	if a, b := scope.Next(now.Add(time.Second)); !a || b {
++		t.Fatal("tcp")
++	}
++	if a, b := scope.Next(now.Add(91 * time.Second)); a || b {
++		t.Fatal("tcp expiry")
++	}
++	scope.Replied()
++	if a, b := scope.Next(now); a || b {
++		t.Fatal("reply")
++	}
++	for _, host := range []string{"", "controlplane.tailscale.com", "device.ts.net.", "router.lan"} {
++		if WebScope(client, ip, host, "proxy", "a", "").Host != "" {
++			t.Fatal(host)
++		}
++	}
++	for _, addr := range []string{"100.90.10.2", "fd7a:115c:a1e0::2"} {
++		if WebScope(client, netip.MustParseAddr(addr), "example.org", "proxy", "a", "").Host != "" {
++			t.Fatal(addr)
++		}
++	}
++	for i := 0; i < 500; i++ {
++		scope.Client = scope.Client.Next()
++		scope.NoteTCP(now)
++	}
++	if len(hints) > 256 {
++		t.Fatal("size")
++	}
++}
+--- /dev/null
++++ b/experimental/clashapi/trafficontrol/recovery.go
+@@ -0,0 +1,106 @@
++package trafficontrol
++
++import (
++	"os"
++	"sync/atomic"
++	"time"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/atlas"
++	C "github.com/sagernet/sing-box/constant"
++)
++
++type planned interface {
++	AtlasBackup(string, bool) adapter.Outbound
++}
++type recovery struct {
++	scope    atlas.Scope
++	selector planned
++	quic     bool
++	attempts atomic.Int32
++	watching atomic.Bool
++	stalled  atomic.Int64
++	expires  atomic.Int64
++	closed   atomic.Bool
++}
++
++func observe(m adapter.InboundContext, group adapter.Outbound, profile, host string, udp bool) *recovery {
++	if m.Inbound != "tun" || m.Destination.Port != 443 || (udp && (!atlas.Auto || m.Protocol != C.ProtocolQUIC)) {
++		return nil
++	}
++	g, ok := group.(planned)
++	if !ok || g.AtlasBackup(profile, false) == nil {
++		return nil
++	}
++	process := ""
++	if m.ProcessInfo != nil {
++		process = m.ProcessInfo.ProcessPath
++	}
++	scope := atlas.WebScope(m.Source.Addr, m.Destination.Addr, host, group.Tag(), profile, process)
++	if scope.Host == "" {
++		return nil
++	}
++	return &recovery{scope: scope, selector: g, quic: udp}
++}
++
++// One bounded timer per busy flow, only after an established download
++// receives further client traffic. No payload, destination log or replay.
++func (r *recovery) demand(down, up *atomic.Int64, n int64) {
++	if r == nil || r.closed.Load() || n < 32 {
++		return
++	}
++	baseline := down.Load()
++	if baseline < 65536 || !r.watching.CompareAndSwap(false, true) {
++		return
++	}
++	sent := up.Load()
++	select {
++	case pending <- struct{}{}:
++	default:
++		r.watching.Store(false)
++		return
++	}
++	time.AfterFunc(2200*time.Millisecond, func() {
++		defer func() { <-pending; r.watching.Store(false) }()
++		if r.closed.Load() || down.Load() != baseline || up.Load()-sent < 64 || r.selector.AtlasBackup(r.scope.Profile, false) == nil {
++			return
++		}
++		r.expires.Store(time.Now().Add(8 * time.Second).UnixMilli())
++		r.stalled.Store(baseline)
++		_, _ = os.Stderr.WriteString("atlas-pending " + r.scope.Profile + "\n")
++	})
++}
++
++func (r *recovery) unanswered(n int64, elapsed time.Duration, down *atomic.Int64, expire func()) {
++	if r == nil || !r.quic || n < 1200 || down.Load() != 0 || r.closed.Load() {
++		return
++	}
++	if r.attempts.Add(1) < 2 || elapsed < time.Second || !r.watching.CompareAndSwap(false, true) {
++		return
++	}
++	if r.selector.AtlasBackup(r.scope.Profile, false) == nil || !r.scope.Silent(time.Now(), r.selector.AtlasBackup(r.scope.Profile, true) != nil) {
++		r.watching.Store(false)
++		return
++	}
++	// Release only this silent UDP association. The next packet is routed afresh.
++	go func() {
++		if !r.closed.Load() && down.Load() == 0 {
++			expire()
++		}
++	}()
++}
++
++func (r *recovery) matches(group, key string, download int64) bool {
++	return r != nil && !r.closed.Load() && r.scope.Group == group && r.scope.Profile == key && download > 0 && r.stalled.Load() == download && time.Now().UnixMilli() < r.expires.Load()
++}
++
++func (m *Manager) RecoverStalled(group, key string) {
++	m.connections.Range(func(_ uuid.UUID, t Tracker) bool {
++		meta := t.Metadata()
++		if meta.recovery.matches(group, key, meta.Download.Load()) {
++			_ = t.Close()
++		}
++		return true
++	})
++}
+--- /dev/null
++++ b/experimental/clashapi/trafficontrol/recovery_test.go
+@@ -0,0 +1,84 @@
++package trafficontrol
++
++import (
++	"github.com/gofrs/uuid/v5"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/atlas"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type fakePlan struct{ adapter.Outbound }
++
++func (p fakePlan) AtlasBackup(k string, udp bool) adapter.Outbound { return p }
++
++type mockFlow struct {
++	meta   TrackerMetadata
++	closed bool
++}
++
++func (f *mockFlow) Metadata() *TrackerMetadata { return &f.meta }
++func (f *mockFlow) Close() error               { f.closed = true; return nil }
++func flow(quic bool) *mockFlow {
++	id, _ := uuid.NewV4()
++	r := &recovery{scope: atlas.Scope{Client: netip.MustParseAddr("192.168.8.8"), Host: "example.net", Group: "proxy", Profile: "a"}, selector: fakePlan{}, quic: quic}
++	return &mockFlow{meta: TrackerMetadata{ID: id, Download: new(atomic.Int64), Upload: new(atomic.Int64), recovery: r}}
++}
++func TestAtlasSilentQUIC(t *testing.T) {
++	m := flow(true).Metadata()
++	r := m.recovery
++	done := make(chan bool, 1)
++	closeFlow := func() { done <- true }
++	r.unanswered(1200, 0, m.Download, closeFlow)
++	r.unanswered(1200, 100*time.Millisecond, m.Download, closeFlow)
++	if r.watching.Load() {
++		t.Fatal("early")
++	}
++	r.unanswered(1200, time.Second, m.Download, closeFlow)
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("association retained")
++	}
++	if a, b := r.scope.Next(time.Now()); a || !b {
++		t.Fatal("no backup")
++	}
++	m = flow(true).Metadata()
++	m.Download.Add(1)
++	for i := 0; i < 3; i++ {
++		m.recovery.unanswered(1250, time.Second, m.Download, closeFlow)
++	}
++	if m.recovery.watching.Load() {
++		t.Fatal("healthy")
++	}
++}
++func TestAtlasSelectiveRecovery(t *testing.T) {
++	manager := NewManager()
++	stopped, idle, resumed, other := flow(false), flow(true), flow(false), flow(true)
++	other.meta.recovery.scope.Group = "section"
++	for _, f := range []*mockFlow{stopped, idle, resumed, other} {
++		manager.Join(f)
++		m := f.Metadata()
++		m.Download.Store(100000)
++		m.recovery.demand(m.Download, m.Upload, 128)
++		if f != idle {
++			m.Upload.Add(100)
++		}
++	}
++	time.Sleep(2400 * time.Millisecond)
++	resumed.meta.Download.Add(1)
++	manager.RecoverStalled("proxy", "b")
++	if stopped.closed {
++		t.Fatal("wrong failed profile")
++	}
++	manager.RecoverStalled("proxy", "a")
++	if !stopped.closed || idle.closed || resumed.closed || other.closed {
++		t.Fatal("bad scope")
++	}
++	manager.RecoverStalled("section", "a")
++	if !other.closed {
++		t.Fatal("quic")
++	}
++}

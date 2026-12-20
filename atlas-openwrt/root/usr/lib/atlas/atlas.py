@@ -1026,7 +1026,10 @@ def race_reserves(pool,current,groups,plans,active,url,stop,observed,checked):
                 if key not in selector.get('all',[]) or key not in live:continue
                 if not any(n['key']==key for n in members):continue
                 favorite_failed(tag,policy,active)
-                clash_request('PUT','/proxies/'+tag,{'name':key})
+                change={'name':key}
+                if selector.get('atlas_standby') and policy.get('warm_reserve'):
+                    change['failed']=active
+                clash_request('PUT','/proxies/'+tag,change)
                 if clash_request().get('proxies',{}).get(tag,{}).get('now')!=key:return False
             winners[pair]=(key,delay)
             break
@@ -1230,7 +1233,7 @@ def comparable_routes(config):
     return config['route'],config['dns'],outputs
 
 
-def commit_selection(current, wire, live, targets, defaults):
+def commit_selection(current, wire, live, targets, defaults, previous_settings):
     """Run under locked(). Compensate even a PUT whose reply was lost."""
     previous={}
     for tag,key in targets.items():
@@ -1262,6 +1265,8 @@ def commit_selection(current, wire, live, targets, defaults):
                     if desired not in out.get('outbounds',[]):raise AtlasError('Обновите состав профилей.')
                     out['default']=desired
                 changes[path]=saved
+    marker=applied_selection(current['settings'],[k for k in LIVE_FIELDS if current['settings'].get(k)!=previous_settings.get(k)])
+    if marker:changes[RUN/'applied.json']=marker
     changes[STATE]=current
     originals={p:p.read_bytes() if p.exists() else None for p in changes}
     attempted=[];written=[]
@@ -1362,7 +1367,7 @@ def quick_profiles(current, previous, *, manual=False):
         targets[tag]=key
         if tag in changed or (tag=='proxy' and old['selected']!='auto'):
             defaults[tag]='policy-block' if guarded else native
-    reply=commit_selection(current,wire,live,targets,defaults)
+    reply=commit_selection(current,wire,live,targets,defaults,old)
     if manual and favorite:
         path=RUN/'favorite-recovery.json'
         records=read_json(path,{})
@@ -2354,7 +2359,7 @@ def apply(current, enable=False):
                     config_store = stored_config_dir(current['settings'])
                     atomic(config_store / 'active.json', candidate)
                     atomic(config_store / 'last-good.json', candidate)
-                    atomic(RUN / 'applied.json', {'at': int(time.time())})
+                    atomic(RUN / 'applied.json', {'at': int(time.time()),'signature':apply_signature(current)})
                     maintain_artifacts(current)
                     pending = [s for s in current['subscriptions'] if s.get('enabled', True)
                                and s.get('change', {}).get('review_required')]
@@ -2992,6 +2997,41 @@ def public_srs_stats(items):
     return stats
 
 
+LIVE_FIELDS=('selected','section_choices','favorite_profile','favorite_order')
+
+
+def apply_signature(current):
+    # Only private digests in tmpfs. Omit measurements, download times and errors.
+    def digest(value):
+        return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    settings={k:v for k,v in current['settings'].items() if k not in LIVE_FIELDS and k not in ('interval_hours','list_catalogue')}
+    pools,lists=refresh_signature(current)
+    settings['remote_lists']=[item for item in lists if item.get('enabled',True)]
+    pools=[(sub_id,nodes,sub.get('source_countries',[]),sub.get('source_exclude_names',[]))
+           for sub,(sub_id,enabled,nodes) in zip(current['subscriptions'],pools) if enabled]
+    return dict(config=digest((settings,pools)),**{k:digest(current['settings'].get(k)) for k in LIVE_FIELDS})
+
+
+def needs_apply(current):
+    applied=read_json(RUN/'applied.json',{}).get('signature')
+    if applied:return applied!=apply_signature(current)
+    # First status after upgrading a running service from an older release.
+    try:
+        active=normalized_config(active_api_config())
+        desired=runtime_config(current,persist=False)
+        return comparable_routes(active)!=comparable_routes(desired)
+    except (AtlasError,OSError,ValueError,TypeError,KeyError):
+        return True
+
+
+def applied_selection(settings,fields):
+    marker=read_json(RUN/'applied.json',{})
+    if not marker.get('signature'):return None
+    for k in fields:
+        marker['signature'][k]=hashlib.sha256(json.dumps(settings.get(k),sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return marker
+
+
 def status_revision():
     parts=[]
     for path in (STATE,CONFIG,RUN/'upgrade-info.json',RUN/'applied.json',RUN/'checks.json',RUN/'selftest.json',RUN/'adaptive-rules.json',RUN/'startup.json'):
@@ -3090,7 +3130,8 @@ def public_status():
             'srs_stats': public_srs_stats(current['settings'].get('remote_lists',[])),
             'resources':snapshot(active_config),'runtime': runtime_status(raw_nodes, running,current['settings']), 'eligible_count': len(eligible),
             'checks': read_json(RUN / 'checks.json', {}), 'job': active_job(),
-            'applied': read_json(RUN / 'applied.json', {}), 'privacy': privacy,
+            'applied': {'at':read_json(RUN/'applied.json',{}).get('at')}, 'privacy':privacy,
+            'needs_apply':running and needs_apply(current),
             'privacy_egress': read_json(RUN / 'privacy-egress.json', {}),
             'selftest': read_json(RUN / 'selftest.json', {}),
             'auto_selection': read_json(RUN / 'auto-selection.json', {}),
@@ -3369,6 +3410,8 @@ def dispatch(method, args):
             for out in wire.get('outbounds',[]):
                 if out.get('tag') == args.get('group'): out['default'] = selection['name']
             atomic(CONFIG,wire)
+            marker=applied_selection(current['settings'],['selected' if args.get('group')=='proxy' else 'section_choices'])
+            if marker:atomic(RUN/'applied.json',marker)
             for filename in ('active.json','last-good.json'):
                 atomic(stored_config_dir(current['settings']) / filename,active)
         elif method == 'export_backup':
@@ -3969,6 +4012,11 @@ def supervise_engine():
             return 1
         config=prepare_engine_start(read_json(CONFIG,None))
         current=state()
+        # Adopt an existing matching configuration once on upgrade.
+        if not read_json(RUN/'applied.json',{}).get('signature') and not needs_apply(current):
+            marker=read_json(RUN/'applied.json',{})
+            marker['signature']=apply_signature(current)
+            atomic(RUN/'applied.json',marker)
         # A restored config may exist before volatile cache directories are
         # recreated after reboot. Prepare them for every engine start.
         prepare_runtime_paths(config,current['settings'])
@@ -4154,6 +4202,7 @@ def main():
         config = runtime_config(current)  # Rebuild after upgrades; stored JSON can lack current background policy.
         check(config)
         atomic(CONFIG, config)
+        atomic(RUN/'applied.json',{'at':int(time.time()),'signature':apply_signature(current)})
         return
     if len(sys.argv) > 1 and sys.argv[1] in ('dhcp-sync', 'dhcp-restore', 'dhcp-boot-restore'):
         try:
